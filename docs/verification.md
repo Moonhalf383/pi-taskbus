@@ -2,7 +2,7 @@
 
 ## Requirement-to-evidence audit
 
-Local verification uses Pi 1.5.2 on Node.js 24.14.1. `npm run validate` passes TypeScript checking and all 87 tests. `npm run test:package` builds and installs a real local tarball and loads the installed extension through Pi (14 published files). `git diff --check` passes. CI retains the Node.js 22.19.0 / 24 matrix; remote CI is not claimed as locally executed evidence.
+Local verification uses Pi 1.5.2 on Node.js 24.14.1. `npm run validate` passes TypeScript checking and all 108 tests. `npm run test:package` builds and installs a real local tarball and loads the installed extension through Pi (14 published files). `git diff --check` passes. CI retains the Node.js 22.19.0 / 24 matrix; remote CI is not claimed as locally executed evidence.
 
 | Requirement | Implementation | Regression evidence |
 | --- | --- | --- |
@@ -21,6 +21,11 @@ Local verification uses Pi 1.5.2 on Node.js 24.14.1. `npm run validate` passes T
 | Bounded resident panel, full tree, English semantic cues and native tool cards | View and existing renderers | Narrow widths, dark/light colors, regular/fullscreen in-memory TUI, native edit/write/bash regressions |
 | Branch-local replay, accounting recovery and executed-call attribution retained | Semantic event envelopes, existing recovery/attribution | Model branch replay, four recovery tests, concurrency/error/nesting tests, real Pi SDK offline execution |
 | Usable tool schemas, blockers, history and archived-node access | Management actions; `availableWork`; `list.archived` | Management integration and SDK tests; available includes inherited/transitive blocker IDs |
+| Required budgets, initial confidence, forced overrides, timeouts and replay | `src/model.ts` and session deadline handling in `src/index.ts` | `test/countdown.test.ts`, fake-clock extension integration including reload and in-flight audit |
+| Countdown shortcuts, timer colors, aligned tree columns, per-call agent updates | `src/index.ts`, `src/view.ts` | Extension shortcut tests, dark/light and narrow-width rendering assertions, percentage-column alignment, offline Pi SDK transcript |
+| Completed elapsed time, shared confidence color, and task/page totals | `src/model.ts`, `src/view.ts` | Timer freeze/resume and replay; confidence color, branch aggregation, page switching and live updates |
+| Configurable allocation cap defaults to 300 seconds; confidence depends on effort | Configuration, tool and UI validation, and journal replay in `src/config.ts`, `src/index.ts`, `src/model.ts` | Config precedence, allocation boundaries, above-cap legacy replay, and extension integration |
+| Old checkpoints require a one-time budget before future work | `checkpoint_budget_set` journal event, work admission, `budget_set` and timer shortcut | Old-version journal replay and fake-extension migration tests |
 
 ## Independent adversarial review
 
@@ -36,7 +41,7 @@ The archived-prerequisite-copy concern was checked against assignment validation
 
 ## Verification boundaries
 
-Tests use synthetic offline model responses and in-memory terminals; they do not claim live-provider, live-MCP, or physical-terminal visual verification. Page browsing state is preserved while switching pages in the current view, not persisted as task journal data. The package version remains 0.1.0; no npm publication or global Pi configuration change is part of this delivery.
+Tests use synthetic offline model responses and in-memory terminals; they do not claim live-provider, live-MCP, or physical-terminal visual verification. Page browsing state is preserved while switching pages in the current view, not persisted as task journal data. The package version remains 0.1.1; local checks use the source and a temporary installation.
 
 ## Dependency visibility follow-up
 

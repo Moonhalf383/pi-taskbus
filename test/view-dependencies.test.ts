@@ -8,9 +8,9 @@ import { newViewState, rowLine, treeRows, TaskPanelComponent, TaskTreeComponent 
 const theme = { fg: (_: string, t: string) => t, bg: (_: string, t: string) => t, style: (t: string) => t, bold: (t: string) => t } as unknown as Theme;
 function setup() {
   const store = new TaskStore(DEFAULT_CONFIG, () => {});
-  store.commit({ type: "task_created", pageId: "P-1", title: "Source", checkpoints: ["Input", "Optional"] });
+  store.commit({ type: "task_created", pageId: "P-1", title: "Source", checkpoints: [{ title: "Input", budgetSeconds: 120 }, { title: "Optional", budgetSeconds: 120 }] });
   store.commit({ type: "page_created", title: "Delivery" });
-  store.commit({ type: "task_created", pageId: "P-2", title: "Consumer", dependencies: [{ id: "CP-1", kind: "strict" }], checkpoints: ["Work"] });
+  store.commit({ type: "task_created", pageId: "P-2", title: "Consumer", dependencies: [{ id: "CP-1", kind: "strict" }], checkpoints: [{ title: "Work", budgetSeconds: 120 }] });
   const view = { ...newViewState(), pageId: "P-2", selectedId: "CP-3", manualNavigation: true };
   let height = 24;
   const full = new TaskTreeComponent({ state: () => store.state, history: () => store.history }, view, theme, () => {}, () => height, () => {});
@@ -40,7 +40,7 @@ test("ready soft prerequisites keep distinct markers and own detail labels", () 
   const { store, view, full, row } = setup();
   store.commit({ type: "checkpoint_completed", id: "CP-1", summary: "Verified" });
   store.commit({ type: "ignore_changed", id: "CP-2", ignored: true, reason: "Optional" });
-  store.commit({ type: "task_created", pageId: "P-2", title: "Soft", dependencies: [{ id: "T-1", kind: "soft" }], checkpoints: ["Document"] });
+  store.commit({ type: "task_created", pageId: "P-2", title: "Soft", dependencies: [{ id: "T-1", kind: "soft" }], checkpoints: [{ title: "Document", budgetSeconds: 120 }] });
   view.selectedId = "T-3";
   assert.match(row("T-3"), /←s:T-1/);
   assert.doesNotMatch(row("T-3"), /blocked/);
@@ -50,7 +50,7 @@ test("ready soft prerequisites keep distinct markers and own detail labels", () 
 
 test("details wrap and scroll so many prerequisites and blockers remain reachable", () => {
   const { store, full, view, resize } = setup();
-  for (let i = 0; i < 9; i++) store.commit({ type: "checkpoint_added", taskId: "T-1", title: `长标题 🧪 source ${i}` });
+  for (let i = 0; i < 9; i++) store.commit({ type: "checkpoint_added", taskId: "T-1", title: `长标题 🧪 source ${i}`, budgetSeconds: 120 });
   store.commit({ type: "dependencies_changed", id: "CP-3", dependencies: ["CP-2", "CP-4", "CP-5", "CP-6", "CP-7", "CP-8", "CP-9", "CP-10", "CP-11", "CP-12"].map((id) => ({ id, kind: "strict" })), reason: "Review" });
   full.handleInput("\r");
   resize(12);
@@ -83,7 +83,7 @@ test("compact rows preserve blocked and dependency count before long titles", ()
 
 test("short searchable overlay can scroll to last blocker without losing selected row", () => {
   const { store, view, full, resize } = setup();
-  for (let i = 0; i < 5; i++) store.commit({ type: "checkpoint_added", taskId: "T-1", title: `source ${i}` });
+  for (let i = 0; i < 5; i++) store.commit({ type: "checkpoint_added", taskId: "T-1", title: `source ${i}`, budgetSeconds: 120 });
   store.commit({ type: "dependencies_changed", id: "CP-3", dependencies: ["CP-2", "CP-4", "CP-5", "CP-6", "CP-7", "CP-8"].map((id) => ({ id, kind: "strict" })), reason: "Review" });
   full.handleInput("/"); full.handleInput("Work"); full.handleInput("\r");
   full.handleInput("\r"); resize(8);
@@ -101,7 +101,7 @@ test("short searchable overlay can scroll to last blocker without losing selecte
 
 test("dirty and archived prerequisites remain explicit and ignored rows are not labeled blocked", () => {
   const { store, full, row } = setup();
-  store.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "a" }, { title: "b" }] });
+  store.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "a", budgetSeconds: 120 }, { title: "b", budgetSeconds: 120 }] });
   assert.match(row("CP-3"), /blocked/);
   assert.match(row("CP-3"), /!dirty/);
   full.handleInput("\r");

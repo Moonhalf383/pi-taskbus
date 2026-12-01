@@ -53,7 +53,7 @@ test("real Pi SDK enforces attribution and executes built-in and nested tools of
     await session.bindExtensions({ mode: "print", onError: (error) => extensionErrors.push(error.error) });
     const responses: ToolCall[][] = [
       [tool("unbound", "read", { path: "fixture.txt" })],
-      [tool("plan", "task_manage", { action: "task_create", pageId: "P-1", title: "SDK 验证", checkpoints: ["内置读取", "嵌套读取"] })],
+      [tool("plan", "task_manage", { action: "task_create", pageId: "P-1", title: "SDK 验证", checkpoints: [{ title: "内置读取", budgetSeconds: 120 }, { title: "嵌套读取", budgetSeconds: 120 }] })],
       [tool("run1", "task_run", { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: { path: "fixture.txt" } }), tool("run2", "task_run", { taskId: "T-1", checkpointId: "CP-2", tool: "nested_probe", args: {} })],
       [tool("invalid", "task_run", { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: {} })],
       [tool("modelonly", "task_run", { taskId: "T-1", checkpointId: "CP-1", tool: "model_only_probe", args: {} })],
@@ -62,7 +62,7 @@ test("real Pi SDK enforces attribution and executes built-in and nested tools of
       [tool("missing", "task_run", { taskId: "T-1", checkpointId: "CP-2", tool: "read", args: { path: "missing.txt" } })],
       [tool("done", "task_manage", { action: "complete", checkpointId: "CP-1", summary: "成功读取 fixture" })],
       [tool("page", "task_manage", { action: "page_create", title: "SDK page" })],
-      [tool("dependent", "task_manage", { action: "task_create", pageId: "P-2", title: "Dependent", dependencies: [{ id: "CP-1", kind: "strict" }], checkpoints: ["work"] })],
+      [tool("dependent", "task_manage", { action: "task_create", pageId: "P-2", title: "Dependent", dependencies: [{ id: "CP-1", kind: "strict" }], checkpoints: [{ title: "work", budgetSeconds: 120 }] })],
       [tool("depRun", "task_run", { taskId: "T-2", checkpointId: "CP-3", tool: "read", args: { path: "fixture.txt" } })],
       [tool("ignoreBlocked", "task_manage", { action: "ignore", id: "CP-1", ignored: true, reason: "Protected prerequisite" })],
       [tool("invalidate", "task_manage", { action: "reopen", checkpointId: "CP-1", reason: "Upstream changed" })],
@@ -76,7 +76,10 @@ test("real Pi SDK enforces attribution and executes built-in and nested tools of
       [tool("ready", "task_manage", { action: "available", pageId: "P-2", includeBlocked: true })],
       [],
     ];
-    session.agent.streamFunction = () => {
+    let sawCountdownsBetweenTurns = false;
+    session.agent.streamFunction = (_model, context) => {
+      const transcript = JSON.stringify(context.messages);
+      if (transcript.includes("Taskbus countdowns after task_run:")) sawCountdownsBetweenTurns = true;
       const content = responses.shift();
       assert.ok(content, "unexpected model request");
       const message: AssistantMessage = { role: "assistant", content: content.length ? content : [{ type: "text", text: "完成" }], api: "anthropic-messages", provider: "anthropic", model: model.id, usage: structuredClone(zeroUsage), stopReason: content.length ? "toolUse" : "stop", timestamp: Date.now() };
@@ -87,6 +90,7 @@ test("real Pi SDK enforces attribution and executes built-in and nested tools of
     };
     await session.prompt("离线验证 taskbus");
     assert.deepEqual(extensionErrors, []);
+    assert.equal(sawCountdownsBetweenTurns, true);
     const results = session.messages.filter((message) => message.role === "toolResult");
     const unbound = results.find((message) => message.toolCallId === "unbound")!;
     assert.equal(unbound.isError, true);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -21,6 +21,10 @@ function harness() {
   const shortcuts = new Map<string, any>();
   const widgets = new Map<string, any>();
   const widgetCalls: { key: string; placement?: string }[] = [];
+  const messages: { content: string; display: boolean }[] = [];
+  const notifications: string[] = [];
+  let promptAnswer: string | undefined;
+  let interactTree: ((component: any) => void | Promise<void>) | undefined;
   let requestedRenders = 0;
   const theme = { style: (text: string) => text, fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
   const pi = {
@@ -35,7 +39,7 @@ function harness() {
       if (branch !== all) branch.push(entry);
     },
     getAllTools: () => [{ name: "read", exposure: "direct", parameters: {}, description: "Read" }],
-    sendMessage: () => {},
+    sendMessage: (message: (typeof messages)[number]) => { messages.push(message); },
   } as unknown as ExtensionAPI;
   const sessionId = randomUUID();
   const ctx = {
@@ -46,11 +50,18 @@ function harness() {
         widgetCalls.push({ key, placement: options?.placement });
         if (factory === undefined) widgets.delete(key);
         else widgets.set(key, typeof factory === "function" ? factory({ terminal: { rows: 30 }, requestRender() { requestedRenders++; } }, theme) : factory);
-      }, notify: () => {},
-      custom: async (factory: any) => {
-        const component = factory({ requestRender() {}, terminal: { rows: 24 } }, theme, {}, () => {});
+      }, notify: (text: string) => { notifications.push(text); },
+      custom: async (factory: any, options: any) => {
+        let answer: string | undefined;
+        const component = factory({ requestRender() {}, terminal: { rows: 24 } }, theme, {}, (value?: string) => { answer = value; });
         assert.ok(component.render(80).length);
-        component.handleInput("j");
+        if (["Forced countdown duration", "Checkpoint time budget"].includes(options?.blocked?.message)) {
+          if (promptAnswer === undefined) component.handleInput("\x1b");
+          else { component.handleInput(promptAnswer); component.handleInput("\r"); }
+          return answer;
+        }
+        if (interactTree) await interactTree(component);
+        else component.handleInput("j");
         assert.ok(component.render(40).length);
       },
     },
@@ -65,7 +76,7 @@ function harness() {
     },
   };
   taskbus(pi);
-  return { dir, all, ctx, handlers, tools, commands, shortcuts, widgets, widgetCalls, renders: () => requestedRenders, setBranch: (value: typeof all) => { branch = value; }, fail: (value: boolean) => { appendFails = value; } };
+  return { dir, all, ctx, handlers, tools, commands, shortcuts, widgets, widgetCalls, messages, notifications, answer: (value?: string) => { promptAnswer = value; }, interact: (fn: typeof interactTree) => { interactTree = fn; }, renders: () => requestedRenders, setBranch: (value: typeof all) => { branch = value; }, fail: (value: boolean) => { appendFails = value; } };
 }
 
 test("resident task tree installs once above editor and refreshes from live state", async () => {
@@ -75,7 +86,7 @@ test("resident task tree installs once above editor and refreshes from live stat
     const panel = h.widgets.get("taskbus");
     assert.equal(h.widgetCalls[0].placement, "aboveEditor");
     assert.match(panel.render(90).join("\n"), /No tasks yet/);
-    await h.tools.get("task_manage").execute("create", { action: "task_create", pageId: "P-1", title: "可见任务", checkpoints: ["可见验收"] }, undefined, undefined, h.ctx);
+    await h.tools.get("task_manage").execute("create", { action: "task_create", pageId: "P-1", title: "可见任务", checkpoints: [{ title: "可见验收", budgetSeconds: 120 }] }, undefined, undefined, h.ctx);
     assert.equal(h.widgets.get("taskbus"), panel);
     assert.equal(h.widgetCalls.length, 1);
     assert.match(panel.render(90).join("\n"), /可见验收/);
@@ -89,7 +100,7 @@ test("resident shortcuts move selection and fold without opening a dialog", asyn
   const h = harness();
   try {
     h.handlers.get("session_start")!({}, h.ctx);
-    await h.tools.get("task_manage").execute("create", { action: "task_create", pageId: "P-1", title: "快捷键任务", checkpoints: Array.from({ length: 20 }, (_, i) => `验收 ${i}`) }, undefined, undefined, h.ctx);
+    await h.tools.get("task_manage").execute("create", { action: "task_create", pageId: "P-1", title: "快捷键任务", checkpoints: Array.from({ length: 20 }, (_, i) => ({ title: `验收 ${i}`, budgetSeconds: 120 })) }, undefined, undefined, h.ctx);
     const panel = h.widgets.get("taskbus");
     await h.shortcuts.get("alt+j").handler(h.ctx);
     assert.match(panel.render(90).join("\n"), />.*CP-1/);
@@ -126,8 +137,9 @@ test("failed accounting remains inspectable and recovers before work resumes", a
   const h = harness();
   try {
     h.handlers.get("session_start")!({}, h.ctx);
-    await h.tools.get("task_manage").execute("manage", { action: "task_create", pageId: "P-1", title: "任务", checkpoints: ["验收"] }, undefined, undefined, h.ctx);
-    h.fail(true);
+    await h.tools.get("task_manage").execute("manage", { action: "task_create", pageId: "P-1", title: "任务", checkpoints: [{ title: "验收", budgetSeconds: 120 }] }, undefined, undefined, h.ctx);
+    const execute = h.ctx.executeTool;
+    h.ctx.executeTool = async () => { h.fail(true); return execute(); };
     const outcome = await h.tools.get("task_run").execute("root", { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: {} }, undefined, undefined, h.ctx);
     assert.equal(outcome.isError, true);
     await h.commands.get("taskbus").handler("", h.ctx);
@@ -147,10 +159,10 @@ test("management exposes pages, dependencies, ignore, refresh and actionable ava
     const manage = (input: unknown) => h.tools.get("task_manage").execute("manage", input, undefined, undefined, h.ctx);
     const data = async (input: unknown) => (await manage(input)).details;
     await assert.rejects(() => manage({ action: "task_create", title: "Missing page", checkpoints: [] }), /pageId/);
-    await manage({ action: "task_create", pageId: "P-1", title: "Source", checkpoints: ["source"] });
+    await manage({ action: "task_create", pageId: "P-1", title: "Source", checkpoints: [{ title: "source", budgetSeconds: 120 }] });
     const pages = await data({ action: "pages" }); assert.equal(pages[0].id, "P-1");
     await manage({ action: "page_create", title: "Second" });
-    await manage({ action: "task_create", pageId: "P-2", title: "Consumer", dependencies: [{ id: "CP-1", kind: "strict" }], checkpoints: [{ title: "consume", dependencies: [] }] });
+    await manage({ action: "task_create", pageId: "P-2", title: "Consumer", dependencies: [{ id: "CP-1", kind: "strict" }], checkpoints: [{ title: "consume", budgetSeconds: 120, dependencies: [] }] });
     let work = await data({ action: "available", pageId: "P-2", includeBlocked: true });
     assert.equal(work[0].available, false); assert.match(work[0].blockers.join(" "), /strict CP-1/);
     await assert.rejects(() => manage({ action: "ignore", id: "CP-1", ignored: true, reason: "Try" }), /Strict/);
@@ -168,14 +180,163 @@ test("management exposes pages, dependencies, ignore, refresh and actionable ava
   } finally { rmSync(h.dir, { recursive: true }); }
 });
 
+test("both shortcuts control a blocked checkpoint; the idle scheduler expires it and notifies the session", async ({ mock }) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const h = harness();
+  try {
+    h.handlers.get("session_start")!({}, h.ctx);
+    const manage = async (input: unknown) => (await h.tools.get("task_manage").execute("manage", input, undefined, undefined, h.ctx)).details;
+    await manage({ action: "task_create", pageId: "P-1", title: "Dependency", checkpoints: [
+      { title: "Input", budgetSeconds: 20 },
+      { title: "Blocked", budgetSeconds: 15, dependencies: [{ id: "CP-1", kind: "strict" }] },
+    ] });
+    await h.shortcuts.get("alt+j").handler(h.ctx);
+    await h.shortcuts.get("alt+j").handler(h.ctx);
+    const toggle = () => h.shortcuts.get("alt+t").handler(h.ctx);
+    await toggle(); // Escape.
+    assert.equal(h.messages.length, 0);
+    h.answer("1.5");
+    await toggle();
+    assert.match(h.notifications.at(-1)!, /positive integer/);
+    h.answer("2");
+    await toggle();
+    assert.match(h.messages.at(-1)!.content, /CP-2 started a 2s forced countdown/);
+    assert.match(h.widgets.get("taskbus").render(120).join("\n"), /blocked.*F:2\.0s/);
+    let item = (await manage({ action: "available", includeBlocked: true }))[1];
+    assert.equal(item.available, false);
+    assert.match(item.blockers.join(" "), /requires strict CP-1/);
+    await toggle();
+    assert.match(h.messages.at(-1)!.content, /CP-2 forced countdown cancelled/);
+
+    h.interact(async (tree) => { tree.handleInput("t"); await Promise.resolve(); });
+    await h.commands.get("taskbus").handler("", h.ctx);
+    assert.match(h.messages.at(-1)!.content, /started a 2s forced countdown/);
+    mock.timers.tick(1000);
+    assert.match(h.widgets.get("taskbus").render(120).join("\n"), /F:1\.0s/);
+    mock.timers.tick(1000);
+    assert.match(h.messages.at(-1)!.content, /CP-2 timed out/);
+    assert.match(h.widgets.get("taskbus").render(120).join("\n"), /timed out/);
+    await assert.rejects(() => manage({ action: "refresh", id: "CP-2", summary: "Try" }), /timed out/);
+    await toggle();
+    item = (await manage({ action: "available", includeBlocked: true }))[1];
+    assert.equal(item.available, false);
+    await manage({ action: "complete", checkpointId: "CP-1", summary: "Verified" });
+    item = (await manage({ action: "available" }))[0];
+    assert.equal(item.checkpointId, "CP-2");
+    await toggle();
+    assert.match(h.messages.at(-1)!.content, /CP-2 timed out/);
+  } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
+});
+
+test("first admitted gateway starts the budget and in-flight work is audited after timeout", async ({ mock }) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const h = harness();
+  try {
+    h.handlers.get("session_start")!({}, h.ctx);
+    const manage = (input: unknown) => h.tools.get("task_manage").execute("manage", input, undefined, undefined, h.ctx);
+    await assert.rejects(() => manage({ action: "task_create", pageId: "P-1", title: "Invalid", checkpoints: [{ title: "Missing budget" }] }), /budgetSeconds/);
+    await manage({ action: "task_create", pageId: "P-1", title: "Work", checkpoints: [{ title: "Short", budgetSeconds: 2 }, { title: "Other", budgetSeconds: 9 }] });
+    await h.shortcuts.get("alt+j").handler(h.ctx);
+    await h.shortcuts.get("alt+j").handler(h.ctx);
+    h.answer("12");
+    await h.shortcuts.get("alt+t").handler(h.ctx);
+    mock.timers.tick(1000);
+    h.ctx.executeTool = async () => {
+      const first = { toolCallId: "root/0", parentToolCallId: "root", toolName: "read", input: {} };
+      assert.equal(h.handlers.get("tool_call")!(first, h.ctx), undefined);
+      h.handlers.get("tool_execution_end")!({ toolCallId: "invalid", toolName: "unknown", isError: true }, h.ctx);
+      assert.match(h.messages.at(-1)!.content, /after unknown: CP-1 2s, CP-2 11s \(forced\)/);
+      mock.timers.tick(2000);
+      const second = { ...first, toolCallId: "root/1" };
+      assert.match(h.handlers.get("tool_call")!(second, h.ctx).reason, /timed out/);
+      h.handlers.get("tool_execution_end")!({ ...first, isError: false, durationMs: 2000 }, h.ctx);
+      assert.match(h.messages.at(-1)!.content, /after read: CP-2 9s \(forced\)/);
+      return { result: { content: [{ type: "text", text: "ok" }], details: {} }, isError: false };
+    };
+    const run = (callId: string) => h.tools.get("task_run").execute(callId, { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: {} }, undefined, undefined, h.ctx);
+    assert.equal((await run("root")).isError, false);
+    await assert.rejects(() => run("retry"), /timed out/);
+    const replay = TaskStore.restore(h.all.map((entry) => entry.data), DEFAULT_CONFIG, () => {});
+    assert.equal(replay.state.checkpoints["CP-1"].status, "timed_out");
+    assert.equal(replay.state.checkpoints["CP-1"].effort, 1);
+    assert.equal(replay.state.checkpoints["CP-1"].budgetDeadline, 4000);
+    assert.equal(replay.history.filter((entry) => entry.event.type === "budget_started").length, 1);
+  } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
+});
+
+test("the management tool enforces the configured session budget and tells the agent the limit", async () => {
+  const h = harness();
+  try {
+    mkdirSync(join(h.dir, ".pi"));
+    writeFileSync(join(h.dir, ".pi", "taskbus.json"), JSON.stringify({ maxBudgetSeconds: 360 }));
+    h.handlers.get("session_start")!({}, h.ctx);
+    const prompt = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    h.handlers.get("before_agent_start")!(prompt, h.ctx);
+    assert.match(prompt.systemPromptOptions.sections.taskbus, /from 1 to 360/);
+    const manage = (input: unknown) => h.tools.get("task_manage").execute("manage", input, undefined, undefined, h.ctx);
+    const create = (budgetSeconds: number) => manage({ action: "task_create", pageId: "P-1", title: "Task", checkpoints: [{ title: "Work", budgetSeconds }] });
+    await assert.rejects(() => create(361), /max 360/);
+    await create(360);
+    assert.equal((await manage({ action: "list" })).details.tasks[0].metrics.confidence, 1);
+  } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
+});
+
+test("legacy checkpoints accept one-time budgets through the shortcut or management tool", async () => {
+  const h = harness();
+  try {
+    h.all.push({ type: "custom", customType: ENTRY_TYPE, data: {
+      version: 1, semantics: 2, revision: 1, timestamp: new Date().toISOString(), event: {
+        type: "task_created", pageId: "P-1", title: "Old plan", checkpoints: ["Old one", "Old two"],
+      },
+    } });
+    h.handlers.get("session_start")!({}, h.ctx);
+    const manage = (input: unknown) => h.tools.get("task_manage").execute("manage", input, undefined, undefined, h.ctx);
+    const run = () => h.tools.get("task_run").execute("root", { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: {} }, undefined, undefined, h.ctx);
+    const panel = h.widgets.get("taskbus");
+    assert.match(panel.render(120).join("\n"), /—s/);
+    await assert.rejects(run, /budget_set/);
+    await h.shortcuts.get("alt+j").handler(h.ctx);
+    h.answer("301");
+    await h.shortcuts.get("alt+t").handler(h.ctx);
+    assert.match(h.notifications.at(-1)!, /max 300/);
+    h.answer("40");
+    await h.shortcuts.get("alt+t").handler(h.ctx);
+    assert.match(panel.render(120).join("\n"), /40\.0s/);
+    assert.doesNotMatch(panel.render(120).join("\n"), /F:/);
+    await manage({ action: "budget_set", checkpointId: "CP-2", budgetSeconds: 60 });
+    await assert.rejects(() => manage({ action: "budget_set", checkpointId: "CP-2", budgetSeconds: 90 }), /already has/);
+    assert.equal(h.all.filter((entry) => entry.data.event.type === "budget_started").length, 0);
+    assert.equal((await run()).isError, false);
+    assert.equal(h.all.filter((entry) => entry.data.event.type === "budget_started").length, 1);
+  } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
+});
+
+test("restoring a session expires wall-clock deadlines that elapsed while closed", async ({ mock }) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const h = harness();
+  try {
+    h.handlers.get("session_start")!({}, h.ctx);
+    await h.tools.get("task_manage").execute("manage", { action: "task_create", pageId: "P-1", title: "Work", checkpoints: [{ title: "Short", budgetSeconds: 2 }] }, undefined, undefined, h.ctx);
+    await h.tools.get("task_run").execute("root", { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: {} }, undefined, undefined, h.ctx);
+    h.handlers.get("session_shutdown")!({}, h.ctx);
+    mock.timers.tick(3000);
+    assert.equal(h.messages.filter((message) => message.content.includes("timed out")).length, 0);
+    h.handlers.get("session_start")!({}, h.ctx);
+    assert.match(h.messages.at(-1)!.content, /CP-1 timed out/);
+    h.handlers.get("session_tree")!({}, h.ctx);
+    assert.equal(h.messages.filter((message) => message.content.includes("timed out")).length, 1);
+    assert.equal(h.all.filter((entry) => entry.data.event.type === "checkpoints_expired").length, 1);
+  } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
+});
+
 test("running gateway reserves upstream evidence while unrelated pages remain writable", async () => {
   const h = harness();
   try {
     h.handlers.get("session_start")!({}, h.ctx);
     const manage = (input: unknown) => h.tools.get("task_manage").execute("manage", input, undefined, undefined, h.ctx);
-    await manage({ action: "task_create", pageId: "P-1", title: "Source", checkpoints: ["source"] });
+    await manage({ action: "task_create", pageId: "P-1", title: "Source", checkpoints: [{ title: "source", budgetSeconds: 120 }] });
     await manage({ action: "complete", checkpointId: "CP-1", summary: "Verified" });
-    await manage({ action: "task_create", pageId: "P-1", title: "Consumer", dependencies: [{ id: "T-1", kind: "strict" }], checkpoints: ["consume"] });
+    await manage({ action: "task_create", pageId: "P-1", title: "Consumer", dependencies: [{ id: "T-1", kind: "strict" }], checkpoints: [{ title: "consume", budgetSeconds: 120 }] });
     h.ctx.executeTool = async () => {
       await assert.rejects(() => manage({ action: "reopen", checkpointId: "CP-1", reason: "Mutate source" }), /active work/);
       await manage({ action: "page_create", title: "Unrelated" });

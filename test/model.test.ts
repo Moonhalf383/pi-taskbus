@@ -7,7 +7,7 @@ function setup() {
   const log: Envelope[] = [];
   const store = new TaskStore(DEFAULT_CONFIG, (entry) => log.push(structuredClone(entry)));
   store.commit({ type: "initialized", config: DEFAULT_CONFIG });
-  store.commit({ type: "task_created", pageId: "P-1", title: "项目", checkpoints: ["验收 A", "验收 B"] });
+  store.commit({ type: "task_created", pageId: "P-1", title: "项目", checkpoints: [{ title: "验收 A", budgetSeconds: 1 }, { title: "验收 B", budgetSeconds: 1 }] });
   return { store, log };
 }
 function work(checkpointId = "CP-1", units: 0 | 1 = 1): Event {
@@ -52,7 +52,7 @@ test("completion freezes confidence and reopening continues historical effort", 
 test("checkpoint split conserves effort and preserves archive and ordering", () => {
   const { store } = setup();
   for (let i = 0; i < 12; i++) store.commit(work());
-  store.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "细化 A", share: 1 }, { title: "细化 B", share: 3 }] });
+  store.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "细化 A", budgetSeconds: 1, share: 1 }, { title: "细化 B", budgetSeconds: 1, share: 3 }] });
   const source = store.state.checkpoints["CP-1"];
   assert.equal(source.status, "archived");
   assert.deepEqual(source.replacementIds, ["CP-3", "CP-4"]);
@@ -64,7 +64,7 @@ test("checkpoint split conserves effort and preserves archive and ordering", () 
   assert.equal(metrics(store.state).effort, 12);
   assert.equal(metrics(store.state).total, 3);
   assert.throws(() => validateTarget(store.state, "T-1", "CP-1"));
-  assert.throws(() => store.commit({ type: "checkpoint_split", id: "CP-2", parts: [{ title: "x", share: 1 }, { title: "y" }] }));
+  assert.throws(() => store.commit({ type: "checkpoint_split", id: "CP-2", parts: [{ title: "x", budgetSeconds: 1, share: 1 }, { title: "y", budgetSeconds: 1 }] }));
 });
 
 test("task split migrates each checkpoint once and preserves aggregate metrics", () => {
@@ -85,7 +85,7 @@ test("task split migrates each checkpoint once and preserves aggregate metrics",
 
 test("ancestor progress aggregates descendant checkpoint counts", () => {
   const { store } = setup();
-  for (let i = 0; i < 8; i++) store.commit({ type: "checkpoint_added", taskId: "T-1", title: `额外 ${i}` });
+  for (let i = 0; i < 8; i++) store.commit({ type: "checkpoint_added", taskId: "T-1", title: `额外 ${i}`, budgetSeconds: 1 });
   store.commit({ type: "checkpoint_completed", id: "CP-1", summary: "完成" });
   store.commit({ type: "task_split", taskId: "T-1", groups: [
     { title: "one", checkpointIds: ["CP-1"] },
@@ -111,7 +111,7 @@ test("running leaf locks itself and ancestors while unrelated tasks remain avail
 test("transition and persistence failures preserve committed state", () => {
   const { store } = setup();
   const before = structuredClone(store.state);
-  assert.throws(() => store.commit({ type: "task_created", pageId: "P-1", title: "x", checkpoints: ["a", " "] }));
+  assert.throws(() => store.commit({ type: "task_created", pageId: "P-1", title: "x", checkpoints: [{ title: "a", budgetSeconds: 1 }, { title: " ", budgetSeconds: 1 }] }));
   assert.deepEqual(store.state, before);
   const failing = new TaskStore(DEFAULT_CONFIG, () => { throw new Error("disk full"); });
   assert.throws(() => failing.commit({ type: "initialized", config: DEFAULT_CONFIG }), /disk full/);
@@ -134,7 +134,7 @@ test("branch-local replay restores configuration, audit and IDs", () => {
 test("checkpoint count suggestions are independent from confidence", () => {
   const { store } = setup();
   let notices: string[] = [];
-  for (let i = 0; i < 7; i++) notices = store.commit({ type: "checkpoint_added", taskId: "T-1", title: `CP ${i}` }).notices;
+  for (let i = 0; i < 7; i++) notices = store.commit({ type: "checkpoint_added", taskId: "T-1", title: `CP ${i}`, budgetSeconds: 1 }).notices;
   assert.match(notices[0], /exceeding the limit of 8/);
   assert.equal(metrics(store.state).confidence, 1);
 });

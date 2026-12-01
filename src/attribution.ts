@@ -25,8 +25,8 @@ export class Attribution {
   private readonly calls = new Map<string, RunningCall>();
   constructor(private readonly management: ReadonlySet<string>) {}
 
-  begin(id: string, binding: Binding, state: State): void {
-    validateTarget(state, binding.taskId, binding.checkpointId);
+  begin(id: string, binding: Binding, state: State, now = Date.now()): void {
+    validateTarget(state, binding.taskId, binding.checkpointId, now);
     if (this.roots.has(id)) throw new Error("Duplicate task_run call ID");
     this.roots.set(id, { ...binding, records: [], notices: [] });
   }
@@ -42,7 +42,8 @@ export class Attribution {
     const rootId = parent?.rootId ?? parentId;
     const root = this.roots.get(rootId);
     if (!root) return "This call has no valid task_run attribution";
-    validateTarget(state, root.taskId, root.checkpointId);
+    try { validateTarget(state, root.taskId, root.checkpointId); }
+    catch (error) { return (error as Error).message; }
     this.calls.set(event.toolCallId, {
       taskId: root.taskId, checkpointId: root.checkpointId, rootId, parentId,
       tool: event.toolName, ran: false, descendantRan: false,

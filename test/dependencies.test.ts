@@ -5,7 +5,7 @@ import { TaskStore, nodeState, executionBlockers, metrics, availableWork, assert
 
 function setup() { return new TaskStore(DEFAULT_CONFIG, () => {}); }
 function create(s: TaskStore, title = "Task", dependencies: Dependency[] = [], checkpoints = ["one", "two"]) {
-  return s.commit({ type: "task_created", pageId: "P-1", title, dependencies, checkpoints }).ids;
+  return s.commit({ type: "task_created", pageId: "P-1", title, dependencies, checkpoints: checkpoints.map((title) => ({ title, budgetSeconds: 120 })) }).ids;
 }
 const ignore = (s: TaskStore, id: string, ignored = true) => s.commit({ type: "ignore_changed", id, ignored, reason: "Reviewed scope" });
 const refresh = (s: TaskStore, id: string, outcome?: "keep" | "reopen", dependencies?: Dependency[]) => s.commit({ type: "node_refreshed", id, summary: "Reviewed evidence", outcome, dependencies });
@@ -56,7 +56,7 @@ test("dependencies gate execution, inherit from ancestors, and reject containmen
 
 test("split keeps archived dependency edges, propagates dirty, and refresh repairs atomically", () => {
   const s = setup(); create(s); create(s, "dependent", [{ id: "CP-1", kind: "strict" }]);
-  const split = s.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "first" }, { title: "second" }] });
+  const split = s.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "first", budgetSeconds: 120 }, { title: "second", budgetSeconds: 120 }] });
   assert.equal(s.state.tasks["T-2"].dependencies![0].id, "CP-1");
   assert.equal(nodeState(s.state, "T-2").dirty, true);
   assert.throws(() => refresh(s, "T-2"), /Archived/);
@@ -88,7 +88,7 @@ test("aggregate dirty invalidates task dependents while healthy sibling work rem
 
 test("adding work invalidates completed task evidence and active downstream reservations", () => {
   const s = setup(); create(s); done(s, "CP-1"); done(s, "CP-2"); create(s, "consumer", [{ id: "T-1", kind: "strict" }]);
-  const change = { type: "checkpoint_added" as const, taskId: "T-1", title: "new work" };
+  const change = { type: "checkpoint_added" as const, taskId: "T-1", title: "new work", budgetSeconds: 120 };
   assert.throws(() => assertMutationSafe(s.state, change, ["T-2"]), /active work/);
   s.commit(change);
   assert.equal(nodeState(s.state, "T-2").dirty, true);
@@ -100,7 +100,7 @@ test("pages and legacy journal migrate without changing IDs; empty leaves block 
   const s = setup();
   assert.throws(() => s.commit({ type: "task_created", title: "missing page", checkpoints: [] }), /pageId/);
   create(s); const page = s.commit({ type: "page_created", title: "Other" }).ids[0];
-  const created = s.commit({ type: "task_created", pageId: page, title: "cross-page", dependencies: [{ id: "T-1", kind: "strict" }], checkpoints: ["work"] });
+  const created = s.commit({ type: "task_created", pageId: page, title: "cross-page", dependencies: [{ id: "T-1", kind: "strict" }], checkpoints: [{ title: "work", budgetSeconds: 120 }] });
   assert.equal(s.state.pageByTask[created.ids[0]], page);
   const restored = TaskStore.restore(s.history, DEFAULT_CONFIG, () => {});
   assert.deepEqual(restored.state, s.state);
@@ -116,7 +116,7 @@ test("dirty assignment propagates transitively across pages and cannot be acknow
   const s = setup(); create(s);
   s.commit({ type: "dependencies_changed", id: "CP-1", dependencies: [], reason: "Review evidence" });
   const page = s.commit({ type: "page_created", title: "Cross page" }).ids[0];
-  s.commit({ type: "task_created", title: "Consumer", pageId: page, dependencies: [{ id: "T-1", kind: "strict" }], checkpoints: ["dependent"] });
+  s.commit({ type: "task_created", title: "Consumer", pageId: page, dependencies: [{ id: "T-1", kind: "strict" }], checkpoints: [{ title: "dependent", budgetSeconds: 120 }] });
   create(s, "Third", [{ id: "T-2", kind: "strict" }]);
   assert.equal(nodeState(s.state, "T-2").dirty, true);
   assert.equal(nodeState(s.state, "T-3").dirty, true);
@@ -137,12 +137,12 @@ test("certainly done strict prerequisites and uncertainly done soft prerequisite
 
 test("split preserves incoming prerequisites and downstream done requires explicit keep or reopen", () => {
   const s = setup(); create(s, "Source", [], ["source"]); done(s, "CP-1");
-  const ids = s.commit({ type: "task_created", pageId: "P-1", title: "Consumer", checkpoints: [{ title: "work", dependencies: [{ id: "CP-1", kind: "strict" }] }] }).ids;
+  const ids = s.commit({ type: "task_created", pageId: "P-1", title: "Consumer", checkpoints: [{ title: "work", budgetSeconds: 120, dependencies: [{ id: "CP-1", kind: "strict" }] }] }).ids;
   done(s, ids[1]); s.commit({ type: "checkpoint_reopened", id: "CP-1", reason: "new evidence" });
   assert.equal(nodeState(s.state, ids[1]).dirty, true);
   assert.throws(() => refresh(s, ids[1]), /outcome/);
   refresh(s, ids[1], "reopen");
-  const replacements = s.commit({ type: "checkpoint_split", id: ids[1], parts: [{ title: "a" }, { title: "b" }] }).ids;
+  const replacements = s.commit({ type: "checkpoint_split", id: ids[1], parts: [{ title: "a", budgetSeconds: 120 }, { title: "b", budgetSeconds: 120 }] }).ids;
   for (const id of replacements) assert.deepEqual(s.state.checkpoints[id].dependencies, [{ id: "CP-1", kind: "strict" }]);
   assert.throws(() => s.commit({ type: "task_created", pageId: "P-1", title: "archived", dependencies: [{ id: ids[1], kind: "strict" }], checkpoints: [] }), /Archived/);
   assert.equal(s.state.checkpoints[ids[1]].summary, "Verified");
@@ -151,17 +151,17 @@ test("split preserves incoming prerequisites and downstream done requires explic
 test("unrelated mutations remain allowed while active prerequisite mutations are rejected", () => {
   const s = setup(); create(s); done(s, "CP-1"); done(s, "CP-2"); create(s, "Consumer", [{ id: "T-1", kind: "strict" }]);
   assert.doesNotThrow(() => assertMutationSafe(s.state, { type: "page_created", title: "New" }, ["T-2"]));
-  assert.doesNotThrow(() => assertMutationSafe(s.state, { type: "task_created", pageId: "P-1", title: "Independent", checkpoints: ["work"] }, ["T-2"]));
+  assert.doesNotThrow(() => assertMutationSafe(s.state, { type: "task_created", pageId: "P-1", title: "Independent", checkpoints: [{ title: "work", budgetSeconds: 120 }] }, ["T-2"]));
   assert.throws(() => assertMutationSafe(s.state, { type: "checkpoint_reopened", id: "CP-1", reason: "change" }, ["T-2"]), /active work/);
 });
 
 test("splitting cannot launder ignored or dirty checkpoint identity", () => {
   const s = setup(); create(s);
   ignore(s, "CP-1");
-  const ignoredParts = s.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "a" }, { title: "b" }] }).ids;
+  const ignoredParts = s.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "a", budgetSeconds: 120 }, { title: "b", budgetSeconds: 120 }] }).ids;
   for (const id of ignoredParts) assert.equal(nodeState(s.state, id).certainty, "ignored");
   s.commit({ type: "dependencies_changed", id: "CP-2", dependencies: [], reason: "Needs review" });
-  const dirtyParts = s.commit({ type: "checkpoint_split", id: "CP-2", parts: [{ title: "a" }, { title: "b" }] }).ids;
+  const dirtyParts = s.commit({ type: "checkpoint_split", id: "CP-2", parts: [{ title: "a", budgetSeconds: 120 }, { title: "b", budgetSeconds: 120 }] }).ids;
   for (const id of dirtyParts) assert.equal(nodeState(s.state, id).dirty, true);
 });
 
@@ -195,9 +195,9 @@ test("new dependency arrays are isolated from caller mutations and retained arch
   create(s, "Consumer", dependencies);
   dependencies[0].id = "unknown";
   assert.equal(s.state.tasks["T-2"].dependencies![0].id, "CP-1");
-  s.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "a" }, { title: "b" }] });
+  s.commit({ type: "checkpoint_split", id: "CP-1", parts: [{ title: "a", budgetSeconds: 120 }, { title: "b", budgetSeconds: 120 }] });
   const before = s.state;
-  assert.throws(() => s.commit({ type: "task_created", pageId: "P-1", title: "Copy", checkpoints: [{ title: "bad", dependencies: [{ id: "CP-1", kind: "strict" }] }] }), /Archived/);
+  assert.throws(() => s.commit({ type: "task_created", pageId: "P-1", title: "Copy", checkpoints: [{ title: "bad", budgetSeconds: 120, dependencies: [{ id: "CP-1", kind: "strict" }] }] }), /Archived/);
   assert.equal(s.state, before);
 });
 

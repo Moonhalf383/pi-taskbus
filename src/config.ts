@@ -7,9 +7,12 @@ export interface ConfidenceThreshold {
   color: "warning" | "error";
   prompt: string;
 }
+export const MAX_BUDGET_SECONDS = 2_147_483_647;
+
 export interface TaskbusConfig {
   decay: number;
   checkpointLimit: number;
+  maxBudgetSeconds: number;
   reminderEvery: number;
   thresholds: ConfidenceThreshold[];
 }
@@ -17,6 +20,7 @@ export interface TaskbusConfig {
 export const DEFAULT_CONFIG: TaskbusConfig = {
   decay: 0.95,
   checkpointLimit: 8,
+  maxBudgetSeconds: 300,
   reminderEvery: 5,
   thresholds: [
     {
@@ -39,13 +43,18 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 export function validateConfig(value: unknown): TaskbusConfig {
   if (!object(value)) throw new Error("Taskbus configuration must be an object");
-  const keys = ["decay", "checkpointLimit", "reminderEvery", "thresholds"];
+  const keys = ["decay", "checkpointLimit", "maxBudgetSeconds", "reminderEvery", "thresholds"];
   for (const key of Object.keys(value)) if (!keys.includes(key)) throw new Error(`Unknown configuration option: ${key}`);
   if (typeof value.decay !== "number" || !Number.isFinite(value.decay) || value.decay <= 0 || value.decay >= 1) {
     throw new Error("decay must be greater than 0 and less than 1");
   }
   for (const key of ["checkpointLimit", "reminderEvery"] as const) {
     if (!Number.isSafeInteger(value[key]) || (value[key] as number) < 1) throw new Error(`${key} must be a positive integer`);
+  }
+  // Older session snapshots did not store a cap.
+  const maxBudgetSeconds = Object.hasOwn(value, "maxBudgetSeconds") ? value.maxBudgetSeconds : DEFAULT_CONFIG.maxBudgetSeconds;
+  if (typeof maxBudgetSeconds !== "number" || !Number.isInteger(maxBudgetSeconds) || maxBudgetSeconds < 1 || maxBudgetSeconds > MAX_BUDGET_SECONDS) {
+    throw new Error(`maxBudgetSeconds must be a positive integer (max ${MAX_BUDGET_SECONDS})`);
   }
   if (!Array.isArray(value.thresholds)) throw new Error("thresholds must be an array");
   const ids = new Set<string>();
@@ -63,7 +72,7 @@ export function validateConfig(value: unknown): TaskbusConfig {
     if (threshold.color !== "warning" && threshold.color !== "error") throw new Error("Threshold color must be warning or error");
     if (typeof threshold.prompt !== "string" || !threshold.prompt.trim()) throw new Error("Threshold prompt must contain text");
   }
-  const config = structuredClone(value) as unknown as TaskbusConfig;
+  const config = structuredClone({ ...value, maxBudgetSeconds }) as unknown as TaskbusConfig;
   config.thresholds.sort((a, b) => b.below - a.below);
   return config;
 }

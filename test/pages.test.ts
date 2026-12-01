@@ -8,9 +8,9 @@ import { TaskPanelComponent, TaskTreeComponent, newViewState, switchPage, treeRo
 const theme = { fg: (_role: string, text: string) => text, bg: (_role: string, text: string) => text, style: (text: string) => text, bold: (text: string) => text } as unknown as Theme;
 function setup() {
   const store = new TaskStore(DEFAULT_CONFIG, () => {});
-  store.commit({ type: "task_created", pageId: "P-1", title: "First", checkpoints: ["First checkpoint"] });
+  store.commit({ type: "task_created", pageId: "P-1", title: "First", checkpoints: [{ title: "First checkpoint", budgetSeconds: 120 }] });
   store.commit({ type: "page_created", title: "Second page" });
-  store.commit({ type: "task_created", pageId: "P-2", title: "Second", checkpoints: ["Second checkpoint"] });
+  store.commit({ type: "task_created", pageId: "P-2", title: "Second", checkpoints: [{ title: "Second checkpoint", budgetSeconds: 120 }] });
   const view = newViewState();
   const full = new TaskTreeComponent({ state: () => store.state, history: () => store.history }, view, theme, () => {}, () => 24, () => {});
   const panel = new TaskPanelComponent({ state: () => store.state, activeTasks: () => ["T-2"], failure: () => undefined }, view, theme, () => 30);
@@ -52,6 +52,30 @@ test("dirty and ignored retain visible identities, counts and page layout across
     for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width);
   }
   assert.doesNotMatch(full.render(140).map(stripTerminalSequences).join("\n"), /\p{Script=Han}/u);
+});
+
+test("both page summaries aggregate only their tasks and update live", ({ mock }) => {
+  mock.timers.enable({ apis: ["Date"], now: 47_000 });
+  const { store, view, panel, full } = setup();
+  store.commit({ type: "checkpoint_added", taskId: "T-1", title: "Running", budgetSeconds: 90 }, 1000);
+  store.commit({ type: "task_created", pageId: "P-1", title: "Other root", checkpoints: [{ title: "Waiting", budgetSeconds: 60 }] }, 1000);
+  store.commit({ type: "budget_started", id: "CP-1" }, 2000);
+  store.commit({ type: "budget_started", id: "CP-3" }, 17_000);
+  store.commit({ type: "checkpoint_completed", id: "CP-1", summary: "Verified" }, 47_000);
+  store.commit({ type: "task_split", taskId: "T-1", groups: [{ title: "Done group", checkpointIds: ["CP-1"] }, { title: "Running group", checkpointIds: ["CP-3"] }] }, 47_000);
+  for (const component of [panel, full]) {
+    const text = component.render(120).join("\n");
+    assert.match(text, /Time 75\.0s \/ 195\.0s/);
+    assert.match(text, /T-1 First.*75\.0s \/ 135\.0s/);
+  }
+  mock.timers.tick(500);
+  assert.match(full.render(120).join("\n"), /Time 75\.5s \/ 195\.0s/);
+  mock.timers.tick(500);
+  assert.match(full.render(120).join("\n"), /Time 76\.0s \/ 195\.0s/);
+  view.query = "Other root";
+  assert.match(full.render(120).join("\n"), /Time 76\.0s \/ 195\.0s/);
+  switchPage(store.state, view, 1);
+  for (const component of [panel, full]) assert.match(component.render(120).join("\n"), /Time 0\.0s \/ 120\.0s/);
 });
 
 test("page switching during search preserves each query and folding stays page-local", () => {

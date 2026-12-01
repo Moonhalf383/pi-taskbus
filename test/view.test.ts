@@ -10,7 +10,7 @@ const palette: Record<string, number> = { error: 31, warning: 33, success: 32, a
 const theme = { appearance: "dark", style: (text: string, options: { fg?: { r?: number; g?: number; b?: number } }) => `\x1b[38;2;${options.fg?.r};${options.fg?.g};${options.fg?.b}m${text}\x1b[39m`, fg: (color: string, text: string) => `\x1b[${palette[color] ?? 37}m${text}\x1b[39m`, bg: (_color: string, text: string) => `\x1b[44m${text}\x1b[49m`, bold: (text: string) => `\x1b[1m${text}\x1b[22m` } as unknown as Theme;
 function setup() {
   const store = new TaskStore(DEFAULT_CONFIG, () => {});
-  store.commit({ type: "task_created", pageId: "P-1", title: "项目中文树 🌲", checkpoints: ["接口验收", "测试覆盖"] });
+  store.commit({ type: "task_created", pageId: "P-1", title: "项目中文树 🌲", checkpoints: [{ title: "接口验收", budgetSeconds: 120 }, { title: "测试覆盖", budgetSeconds: 120 }] });
   store.commit({ type: "task_split", taskId: "T-1", groups: [{ title: "接口", checkpointIds: ["CP-1"] }, { title: "测试", checkpointIds: ["CP-2"] }] });
   const view = newViewState();
   let closed = false, renders = 0, height = 15;
@@ -21,7 +21,7 @@ function setup() {
 
 test("built-in panel and full-tree labels are English while custom text is preserved", () => {
   const store = new TaskStore(DEFAULT_CONFIG, () => {});
-  store.commit({ type: "task_created", pageId: "P-1", title: "English task", checkpoints: ["English checkpoint"] });
+  store.commit({ type: "task_created", pageId: "P-1", title: "English task", checkpoints: [{ title: "English checkpoint", budgetSeconds: 120 }] });
   const view = newViewState();
   const panel = new TaskPanelComponent({ state: () => store.state, activeTasks: () => [], failure: () => undefined }, view, theme, () => 30);
   const full = new TaskTreeComponent({ state: () => store.state, history: () => store.history }, view, theme, () => {}, () => 20, () => {});
@@ -113,7 +113,7 @@ test("search mode accepts Chinese input and keeps movement keys as query text", 
 
 test("rendering respects widths, resize, details and scrolling bounds", () => {
   const { store, component, resize } = setup();
-  for (let i = 0; i < 100; i++) store.commit({ type: "checkpoint_added", taskId: "T-3", title: `很长的中文标题 ${i} 🧪` });
+  for (let i = 0; i < 100; i++) store.commit({ type: "checkpoint_added", taskId: "T-3", title: `很长的中文标题 ${i} 🧪`, budgetSeconds: 120 });
   component.handleInput("G");
   component.handleInput("\r");
   for (const height of [3, 8, 24, 50]) {
@@ -159,7 +159,7 @@ test("summary and focus have distinct colors in dark and light appearances", () 
     const full = new TaskTreeComponent({ state: () => store.state, history: () => [] }, view, themed, () => {}, () => 20, () => {});
     for (const component of [panel, full]) {
       const summary = component.render(140).find((line) => stripTerminalSequences(line).includes("Confidence"))!;
-      assert.ok(summary.includes(`\x1b[38;2;${cyan}m0% 0/2 · Confidence 100% · Low 0`));
+      assert.ok(summary.includes(`\x1b[38;2;${cyan}m0% 0/2 · Time 0.0s / 240.0s · Confidence 100% · Low 0`));
     }
     const selected = rowLine(store.state, checkpoint, view, themed, 100);
     assert.ok(selected.includes(`\x1b[38;2;${magenta}m>`));
@@ -167,6 +167,107 @@ test("summary and focus have distinct colors in dark and light appearances", () 
     assert.match(selected, /\x1b\[44m/);
     assert.match(selected, /\x1b\[33mpending/);
     assert.match(selected, /\x1b\[32mC:100%/);
+  }
+});
+
+test("confidence numbers start at the same column within a fixed-width field", () => {
+  const store = new TaskStore(DEFAULT_CONFIG, () => {});
+  store.commit({ type: "task_created", pageId: "P-1", title: "Plan", checkpoints: [
+    { title: "100 percent", budgetSeconds: 1 }, { title: "95 percent", budgetSeconds: 120 }, { title: "6 percent", budgetSeconds: 300 },
+  ] });
+  for (const [checkpointId, count] of [["CP-2", 1], ["CP-3", 55]] as const) {
+    for (let i = 0; i < count; i++) store.commit({ type: "work_recorded", taskId: "T-1", checkpointId, callId: `${checkpointId}-${i}`, tool: "read", units: 1, isError: false, durationMs: 1 });
+  }
+  const view = newViewState();
+  const rows = treeRows(store.state, view).filter((row) => row.kind === "checkpoint");
+  const lines = rows.map((row) => stripTerminalSequences(rowLine(store.state, row, view, theme, 100)));
+  assert.deepEqual(lines.map((line) => line.slice(-6)), ["C:100%", "C:95% ", "C:6%  "]);
+  assert.equal(new Set(lines.map((line) => line.indexOf("C:"))).size, 1);
+  assert.equal(new Set(lines.map((line) => line.indexOf("pending"))).size, 1);
+});
+
+test("checkpoint status starts and timer ends share columns without padding task status", ({ mock }) => {
+  mock.timers.enable({ apis: ["Date"], now: 2500 });
+  const store = new TaskStore(DEFAULT_CONFIG, () => {});
+  store.commit({ type: "task_created", pageId: "P-1", title: "Plan 📋", checkpoints: [
+    { title: "中文", budgetSeconds: 300 }, { title: "Complete", budgetSeconds: 120 },
+    { title: "Expired", budgetSeconds: 80 }, { title: "Deferred", budgetSeconds: 20 },
+    { title: "Active", budgetSeconds: 42 },
+  ] }, 1000);
+  store.commit({ type: "budget_started", id: "CP-2" }, 1000);
+  store.commit({ type: "checkpoint_completed", id: "CP-2", summary: "Done" }, 2500);
+  store.commit({ type: "forced_countdown_started", id: "CP-3", seconds: 1 }, 1000);
+  store.expire(2000);
+  store.commit({ type: "ignore_changed", id: "CP-4", ignored: true, reason: "Deferred" }, 2000);
+  store.commit({ type: "forced_countdown_started", id: "CP-5", seconds: 6 }, 2500);
+  const view = { ...newViewState(), selectedId: "CP-3", manualNavigation: true };
+  const full = new TaskTreeComponent({ state: () => store.state, history: () => [] }, view, theme, () => {}, () => 20, () => {});
+  const panel = new TaskPanelComponent({ state: () => store.state, activeTasks: () => [], failure: () => undefined }, view, theme, () => 30);
+  for (const component of [full, panel]) {
+    const lines = component.render(110).map(stripTerminalSequences).filter((line) => /CP-\d/.test(line));
+    assert.equal(lines.length, 5);
+    const timerEnds = new Set(lines.map((line) => {
+      const match = /(300\.0s|1\.5s|0\.0s|20\.0s|F:6\.0s) (pending|done|timed out|ignored)( +)C:100%/.exec(line);
+      assert.ok(match, line);
+      assert.equal(match[2].length + match[3].length, "timed out".length + 2);
+      return visibleWidth(line.slice(0, match.index)) + match[1].length;
+    }));
+    assert.equal(timerEnds.size, 1);
+  }
+  assert.match(full.render(110).map(stripTerminalSequences).join("\n"), /2\.5s \/ 443\.5s 40% 1\/5 \+1 ignored uncertain  C:100%/);
+});
+
+test("pending-only trees leave exactly two spaces between status and confidence", () => {
+  const { store, view, component } = setup();
+  const panel = new TaskPanelComponent({ state: () => store.state, activeTasks: () => [], failure: () => undefined }, view, theme, () => 30);
+  for (const tree of [component, panel]) {
+    const lines = tree.render(110).map(stripTerminalSequences).filter((line) => /CP-\d/.test(line));
+    assert.ok(lines.length);
+    for (const line of lines) assert.match(line, /120\.0s pending  C:100%/);
+  }
+});
+
+test("both trees show unstarted budgets in gray, completed duration in confidence color, and active countdowns in blue", ({ mock }) => {
+  mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const { store, view } = setup();
+  store.commit({ type: "budget_started", id: "CP-2" }, 750);
+  store.commit({ type: "checkpoint_completed", id: "CP-2", summary: "Done" });
+  for (const [appearance, gray, blue] of [["dark", "160;160;160", "100;175;255"], ["light", "112;112;112", "0;78;176"]] as const) {
+    const themed = { ...theme, appearance } as unknown as Theme;
+    const panel = new TaskPanelComponent({ state: () => store.state, activeTasks: () => [], failure: () => undefined }, view, themed, () => 30);
+    const full = new TaskTreeComponent({ state: () => store.state, history: () => [] }, view, themed, () => {}, () => 20, () => {});
+    const rows = (widget: typeof panel | typeof full) => widget.render(110).filter((line) => stripTerminalSequences(line).includes("CP-"));
+    for (const component of [panel, full]) {
+      const [first, second] = rows(component);
+      assert.ok(first.includes(`\x1b[38;2;${gray}m120.0s`));
+      assert.match(second, /\x1b\[32m0\.3s.*\x1b\[32mC:100%/);
+    }
+    store.commit({ type: "forced_countdown_started", id: "CP-1", seconds: 9 });
+    for (const component of [panel, full]) {
+      const [first, second] = rows(component);
+      assert.ok(first.includes(`\x1b[38;2;${blue}mF:9.0s`));
+      assert.match(second, /\x1b\[32m0\.3s.*\x1b\[32mC:100%/);
+      assert.ok(component.render(32).some((line) => line.includes(`\x1b[38;2;${blue}mF:9.0s`)));
+    }
+    store.commit({ type: "forced_countdown_cancelled", id: "CP-1" });
+  }
+});
+
+test("timed-out rows use distinct purple markers in the panel and full tree", () => {
+  const { store, view } = setup();
+  view.selectedId = "CP-1";
+  store.commit({ type: "forced_countdown_started", id: "CP-1", seconds: 1 }, 2000);
+  store.expire(3000);
+  for (const [appearance, purple] of [["dark", "195;153;255"], ["light", "100;40;160"]] as const) {
+    const themed = { ...theme, appearance } as unknown as Theme;
+    const panel = new TaskPanelComponent({ state: () => store.state, activeTasks: () => [], failure: () => undefined }, view, themed, () => 30);
+    const full = new TaskTreeComponent({ state: () => store.state, history: () => [] }, view, themed, () => {}, () => 20, () => {});
+    for (const component of [panel, full]) {
+      const text = component.render(110).join("\n");
+      assert.ok(text.includes(`\x1b[38;2;${purple}mtimed out`));
+      assert.ok(text.includes(`\x1b[38;2;${purple}m0.0s`));
+      assert.ok(component.render(32).join("\n").includes(`\x1b[38;2;${purple}m◷ timed out`));
+    }
   }
 });
 
@@ -214,7 +315,7 @@ test("resident panel shows live task/checkpoint rows, active work and bounded ov
   assert.match(panel.render(90).map(stripTerminalSequences).join("\n"), /●/);
   store.commit({ type: "checkpoint_completed", id: "CP-1", summary: "通过" });
   assert.match(panel.render(90).map(stripTerminalSequences).join("\n"), /50%/);
-  for (let i = 0; i < 20; i++) store.commit({ type: "checkpoint_added", taskId: "T-3", title: `额外 ${i}` });
+  for (let i = 0; i < 20; i++) store.commit({ type: "checkpoint_added", taskId: "T-3", title: `额外 ${i}`, budgetSeconds: 120 });
   assert.match(panel.render(90).map(stripTerminalSequences).join("\n"), /more nodes/);
   failure = "写入失败\n请重试";
   assert.match(panel.render(90).map(stripTerminalSequences).join("\n"), /Tracking error/);

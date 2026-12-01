@@ -1,6 +1,7 @@
 {
   "decay": 0.95,
   "checkpointLimit": 8,
+  "maxBudgetSeconds": 300,
   "reminderEvery": 5,
   "thresholds": [
     {
