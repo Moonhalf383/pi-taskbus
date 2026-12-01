@@ -169,9 +169,14 @@ test("normal budget starts once on admission and expires at the exact deadline",
   assert.throws(() => validateTarget(store.state, "T-1", "CP-1", 910_000), /timed out/);
   assert.throws(() => store.commit(refresh, 910_000), /timed out/);
   assert.throws(() => store.commit({ ...split, parts: [...split.parts] }, 910_000), /timed out/);
+  const beforeExpiry = metrics(store.state, "T-1", 910_000);
   assert.deepEqual(store.expire(910_000), ["CP-1"]);
   assert.deepEqual(store.expire(911_000), []);
   assert.equal(cp().status, "timed_out");
+  assert.equal(cp().elapsedMs, 900_000);
+  assert.equal(beforeExpiry.usedMs, 900_000);
+  assert.equal(beforeExpiry.totalMs, 930_000);
+  assert.deepEqual(metrics(store.state, "T-1", 920_000), beforeExpiry);
   assert.throws(() => store.commit({ type: "checkpoint_reopened", id: "CP-1", reason: "Retry" }, 911_000), /completed/);
   const available = availableWork(store.state, { includeBlocked: true });
   assert.match(available[1].blockers.join(" "), /CP-1 is timed out/);

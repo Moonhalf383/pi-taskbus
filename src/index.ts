@@ -9,7 +9,7 @@ import { createManageRenderers } from "./manage-renderers.ts";
 import { Attribution } from "./attribution.ts";
 import { DEFAULT_CONFIG, MAX_BUDGET_SECONDS, loadConfig } from "./config.ts";
 import { TaskStore, assertMutationSafe, countdownDeadline, secondsRemaining, validateBudgetSeconds, nodeState, availableWork, metrics, type Event } from "./model.ts";
-import { CountdownPrompt, TaskPanelComponent, TaskTreeComponent, newViewState, navigateTree, switchPage, overlayHeight, safeText, treeRows } from "./view.ts";
+import { TIMER_TICK_MS, CountdownPrompt, TaskPanelComponent, TaskTreeComponent, newViewState, navigateTree, switchPage, overlayHeight, safeText, treeRows } from "./view.ts";
 
 export const ENTRY_TYPE = "pi-taskbus.event.v1";
 const MANAGEMENT = new Set(["task_manage"]);
@@ -122,7 +122,7 @@ export default function taskbus(pi: ExtensionAPI): void {
     let next = Infinity;
     for (const checkpoint of Object.values(store.state.checkpoints)) next = Math.min(next, countdownDeadline(checkpoint) ?? Infinity);
     if (!Number.isFinite(next)) return;
-    const delay = Math.max(1, Math.min(next - Date.now(), ctx.mode === "tui" ? 1000 : 2_147_483_647));
+    const delay = Math.max(1, Math.min(next - Date.now(), ctx.mode === "tui" ? TIMER_TICK_MS : 2_147_483_647));
     timer = setTimeout(() => { expire(ctx); refresh(ctx); schedule(ctx); }, delay);
     timer.unref();
   }

@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { confidenceColor } from "./config.ts";
-import { ancestors, getNode, executionBlockers, confidence, countdownDeadline, secondsRemaining, metrics, nodeState, type Checkpoint, type NodeStatus, type State, type Envelope } from "./model.ts";
+import { ancestors, getNode, executionBlockers, confidence, countdownDeadline, metrics, nodeState, type Checkpoint, type NodeStatus, type State, type Envelope } from "./model.ts";
 
 export interface TreeRow { id: string; parentId?: string; depth: number; kind: "task" | "checkpoint"; expandable: boolean }
 export interface ViewState { collapsed: Set<string>; selectedId?: string; query: string; manualNavigation?: boolean; pageId?: string; pageViews?: Record<string, { collapsed: Set<string>; selectedId?: string; query: string; manualNavigation?: boolean }> }
@@ -124,7 +124,12 @@ function roleColor(theme: Theme, role: "summary" | "focus", text: string): strin
 }
 
 function formatSeconds(seconds: number): string { return `${seconds.toFixed(1)}s`; }
-function duration(ms: number): string { return formatSeconds(Math.round(ms / 100) / 10); }
+export const TIMER_TICK_MS = 100;
+function duration(ms: number): string { return formatSeconds(Math.round(ms / TIMER_TICK_MS) / 10); }
+function countdownTime(deadline: number, now: number): string {
+  // Round up so 0.0s is reserved for an expired countdown.
+  return formatSeconds(Math.ceil(Math.max(0, deadline - now) / TIMER_TICK_MS) / 10);
+}
 function timeTotals(stat: ReturnType<typeof metrics>, compact = false): string {
   const used = duration(stat.usedMs), total = duration(stat.totalMs);
   if (compact) return `${used}/${total}${stat.unknownTimeCount ? "+?" : ""}`;
@@ -162,7 +167,7 @@ function checkpointTime(checkpoint: Checkpoint, theme: Theme, scoreColor: Return
     : light ? [0, 78, 176] : [100, 175, 255];
   const label = deadline === undefined
     ? checkpoint.budgetSeconds === undefined ? "—s" : formatSeconds(checkpoint.budgetSeconds)
-    : `${checkpoint.forcedCountdown ? "F:" : ""}${formatSeconds(secondsRemaining(deadline, now))}`;
+    : `${checkpoint.forcedCountdown ? "F:" : ""}${countdownTime(deadline, now)}`;
   return theme.style(label, { fg: { kind: "rgb", r, g, b } });
 }
 
@@ -370,8 +375,9 @@ export class TaskTreeComponent implements Component, Focusable {
       for (const blocker of dependency.blockers) detailLines.push(`Blocked: ${safeText(blocker)}`);
       if (checkpoint) {
         const deadline = countdownDeadline(checkpoint);
-        detailLines.push(`Budget: ${checkpoint.budgetSeconds === undefined ? "missing (t to set)" : formatSeconds(checkpoint.budgetSeconds)}${deadline === undefined ? "" : ` · ${checkpoint.forcedCountdown ? "Forced countdown" : "Remaining"}: ${formatSeconds(secondsRemaining(deadline, now))}`}`);
+        detailLines.push(`Budget: ${checkpoint.budgetSeconds === undefined ? "missing (t to set)" : formatSeconds(checkpoint.budgetSeconds)}${deadline === undefined ? "" : ` · ${checkpoint.forcedCountdown ? "Forced countdown" : "Remaining"}: ${countdownTime(deadline, now)}`}`);
         if (checkpoint.status === "done") detailLines.push(`Completed in: ${checkpoint.elapsedMs === undefined ? "unknown" : duration(checkpoint.elapsedMs)}`);
+        if (checkpoint.status === "timed_out") detailLines.push(`Elapsed at timeout: ${checkpoint.elapsedMs === undefined ? "unknown" : duration(checkpoint.elapsedMs)}`);
         detailLines.push(`Status ${checkpoint.status === "timed_out" ? "timed out" : checkpoint.status} · Effort ${Number(checkpoint.effort.toFixed(3))} · Confidence ${percent(confidence(checkpoint, state.config))}${checkpoint.sourceId ? ` · Split from ${checkpoint.sourceId}` : ""}${semantic.dirty ? " · !dirty" : ""}${semantic.certainty === "ignored" ? " · ignored" : ""}`);
         if (checkpoint.summary) detailLines.push(`Result: ${safeText(checkpoint.summary)}`);
         if (checkpoint.reason) detailLines.push(`Reopened: ${safeText(checkpoint.reason)}`);
