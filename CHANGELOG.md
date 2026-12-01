@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.3]
+
+Checkpoint countdowns in both task trees now refresh every 100 ms and show tenths of a second. Timed-out checkpoint details show elapsed time, which remains included in task and page totals.
+
 ## [0.1.2]
 
 New checkpoints and split parts require `budgetSeconds`. The first admitted `task_run` starts the budget countdown. `maxBudgetSeconds` sets the allocation cap and defaults to 300 seconds. Confidence starts at 100% and decays with counted work. Timed-out checkpoints appear in purple and require a user-started forced countdown to resume. Use `t` in `/taskbus` or `Alt+t` in Pi to start or cancel a forced countdown. The agent receives timeout notices and remaining-time updates after tool calls. Legacy checkpoints need a one-time budget backfill before work can run. Tree rows show gray budgets, blue countdowns, and purple expired timers, with a fixed-width, left-aligned confidence column. Completed checkpoints show actual elapsed time in their confidence color; tasks and pages show elapsed time against the sum of unfinished budgets and completed durations.
