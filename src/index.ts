@@ -8,7 +8,7 @@ import { createRunRenderers } from "./renderers.ts";
 import { createManageRenderers } from "./manage-renderers.ts";
 import { Attribution } from "./attribution.ts";
 import { DEFAULT_CONFIG, MAX_BUDGET_SECONDS, loadConfig } from "./config.ts";
-import { TaskStore, assertMutationSafe, countdownDeadline, secondsRemaining, validateBudgetSeconds, nodeState, availableWork, metrics, type Event } from "./model.ts";
+import { TaskStore, assertMutationSafe, countdownDeadline, countdownNow, secondsRemaining, validateBudgetSeconds, nodeState, availableWork, metrics, type Event } from "./model.ts";
 import { TIMER_TICK_MS, CountdownPrompt, TaskPanelComponent, TaskTreeComponent, newViewState, navigateTree, switchPage, overlayHeight, safeText, treeRows } from "./view.ts";
 
 export const ENTRY_TYPE = "pi-taskbus.event.v1";
@@ -31,6 +31,7 @@ const ActionSchema = Type.Union([
   Type.Object({ action: Type.Literal("task_create"), title: string(), parentId: Type.Optional(id()), pageId: Type.Optional(id()), dependencies: Type.Optional(Dependencies()), checkpoints: Type.Array(CheckpointSchema, { maxItems: 100 }) }),
   Type.Object({ action: Type.Literal("checkpoint_add"), taskId: id(), ...checkpointFields }),
   Type.Object({ action: Type.Literal("budget_set"), checkpointId: id(), budgetSeconds: BudgetSchema }),
+  Type.Object({ action: Type.Literal("budget_extend"), checkpointId: id(), budgetSeconds: BudgetSchema }),
   Type.Object({ action: Type.Literal("ignore"), id: id(), ignored: Type.Boolean(), reason: string() }),
   Type.Object({ action: Type.Literal("dependencies"), id: id(), dependencies: Dependencies(), reason: string() }),
   Type.Object({ action: Type.Literal("refresh"), id: id(), summary: string(), dependencies: Type.Optional(Dependencies()), outcome: Type.Optional(Type.Union([Type.Literal("keep"), Type.Literal("reopen")])) }),
@@ -42,7 +43,7 @@ const ActionSchema = Type.Union([
 ]);
 // Keep an object schema at the provider boundary, then validate each action before mutation.
 const ManagementSchema = Type.Object({
-  action: Type.Union(["list", "available", "pages", "page_create", "history", "tools", "task_create", "checkpoint_add", "budget_set", "ignore", "dependencies", "refresh", "rename", "complete", "reopen", "checkpoint_split", "task_split"].map((value) => Type.Literal(value))),
+  action: Type.Union(["list", "available", "pages", "page_create", "history", "tools", "task_create", "checkpoint_add", "budget_set", "budget_extend", "ignore", "dependencies", "refresh", "rename", "complete", "reopen", "checkpoint_split", "task_split"].map((value) => Type.Literal(value))),
   taskId: Type.Optional(id()), checkpointId: Type.Optional(id()), id: Type.Optional(id()), pageId: Type.Optional(id()),
   title: Type.Optional(string()), budgetSeconds: Type.Optional(BudgetSchema), parentId: Type.Optional(id()), query: Type.Optional(Type.String()),
   dependencies: Type.Optional(Dependencies()), ignored: Type.Optional(Type.Boolean()), includeBlocked: Type.Optional(Type.Boolean()),
@@ -71,6 +72,7 @@ export default function taskbus(pi: ExtensionAPI): void {
   let changed: (() => void) | undefined;
   let updatePanel: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let agentRunning = false;
   const attribution = new Attribution(MANAGEMENT);
   const persist = (entry: Parameters<ExtensionAPI["appendEntry"]>[1]) => pi.appendEntry(ENTRY_TYPE, entry);
   function ready(): TaskStore {
@@ -104,7 +106,7 @@ export default function taskbus(pi: ExtensionAPI): void {
     pi.sendMessage({ customType: "taskbus-countdown", content: `Taskbus: ${content}`, display: true }, { triggerTurn: false });
   }
   function announceTimeout(ids: string[]): void {
-    announceCountdown(`${ids.join(", ")} timed out. The user can start a forced countdown to resume work.`);
+    announceCountdown(`${ids.join(", ")} timed out. Use task_manage budget_extend with checkpointId and budgetSeconds to resume; adding t seconds multiplies that checkpoint's confidence by 0.6^(t/900). The user can also start a forced countdown. Prerequisites still apply.`);
   }
   function expire(ctx: ExtensionContext, now = Date.now()): void {
     if (!store || failure) return;
@@ -118,7 +120,7 @@ export default function taskbus(pi: ExtensionAPI): void {
   }
   function schedule(ctx: ExtensionContext): void {
     clearTimeout(timer);
-    if (!store || failure) return;
+    if (!store || failure || store.state.countdownsPausedAt !== undefined) return;
     let next = Infinity;
     for (const checkpoint of Object.values(store.state.checkpoints)) next = Math.min(next, countdownDeadline(checkpoint) ?? Infinity);
     if (!Number.isFinite(next)) return;
@@ -126,10 +128,25 @@ export default function taskbus(pi: ExtensionAPI): void {
     timer = setTimeout(() => { expire(ctx); refresh(ctx); schedule(ctx); }, delay);
     timer.unref();
   }
+  function updateCountdownClock(ctx: ExtensionContext, running: boolean, now = Date.now()): void {
+    if (!store || failure) return;
+    const paused = store.state.countdownsPausedAt !== undefined;
+    try {
+      if (running && paused) store.commit({ type: "countdowns_resumed" }, now);
+      if (!running && !paused) {
+        expire(ctx, now);
+        if (failure) return;
+        store.commit({ type: "countdowns_paused" }, now);
+      }
+      schedule(ctx);
+      refresh(ctx);
+    } catch (error) { trackingFailed(ctx, error); }
+  }
   function restore(ctx: ExtensionContext): void {
     clearTimeout(timer);
     attribution.clear();
     failure = undefined;
+    let lastRecordedAt = NaN;
     try {
       const entries = ctx.sessionManager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === ENTRY_TYPE).map((entry) => entry.type === "custom" ? entry.data : undefined);
       if (entries.length) store = TaskStore.restore(entries, DEFAULT_CONFIG, persist);
@@ -142,15 +159,21 @@ export default function taskbus(pi: ExtensionAPI): void {
       }
       const sessionKey = createHash("sha256").update(ctx.sessionManager.getSessionFile() ?? ctx.sessionManager.getSessionId()).digest("hex");
       recovery = new WorkRecovery(join(getAgentDir(), "taskbus-recovery", `${sessionKey}.json`));
+      lastRecordedAt = Date.parse(store.history.at(-1)?.timestamp ?? "");
       recovery.recover(store);
     } catch (error) { trackingFailed(ctx, error); }
-    expire(ctx);
-    schedule(ctx);
+    // A legacy or interrupted session has no idle marker; pause at its last recorded activity.
+    updateCountdownClock(ctx, false, Number.isFinite(lastRecordedAt) ? Math.min(lastRecordedAt, Date.now()) : Date.now());
+    if (agentRunning) updateCountdownClock(ctx, true);
     refresh(ctx);
   }
-  pi.on("session_start", (_event, ctx) => { view = newViewState(); restore(ctx); });
+  pi.on("session_start", (_event, ctx) => { agentRunning = false; view = newViewState(); restore(ctx); });
   pi.on("session_tree", (_event, ctx) => restore(ctx));
+  pi.on("agent_start", (_event, ctx) => { agentRunning = true; updateCountdownClock(ctx, true); });
+  pi.on("agent_end", (_event, ctx) => { agentRunning = false; updateCountdownClock(ctx, false); });
   pi.on("session_shutdown", (_event, ctx) => {
+    agentRunning = false;
+    updateCountdownClock(ctx, false);
     clearTimeout(timer);
     store = undefined;
     attribution.clear();
@@ -181,9 +204,10 @@ export default function taskbus(pi: ExtensionAPI): void {
       }
     }
     if (!store || failure) return;
+    const timerNow = countdownNow(store.state, now);
     const countdowns = Object.values(store.state.checkpoints).flatMap((checkpoint) => {
       const deadline = countdownDeadline(checkpoint);
-      return deadline === undefined ? [] : [`${checkpoint.id} ${secondsRemaining(deadline, now)}s${checkpoint.forcedCountdown ? " (forced)" : ""}`];
+      return deadline === undefined ? [] : [`${checkpoint.id} ${secondsRemaining(deadline, timerNow)}s${checkpoint.forcedCountdown ? " (forced)" : ""}`];
     });
     if (countdowns.length) {
       // Pi delivers these after the turn's tool results, preserving tool-call message order.
@@ -198,7 +222,7 @@ export default function taskbus(pi: ExtensionAPI): void {
       "Use task_manage pages/page_create to organize pages. Top-level task_create requires pageId; children inherit their page. Use list/available/history/tools for inspection, and task_create/checkpoint_add/rename/complete/reopen/ignore/dependencies/refresh/checkpoint_split/task_split for management.",
       "task_run supports nestable in-process tools. Inspect names, parameters, promptGuidelines and compatibility with task_manage tools, and follow the target tool guidelines. Each executed leaf work call multiplies granularity confidence by the session decay factor.",
       "Strict prerequisites must stay certain and be clean certainly done before execution; soft prerequisites must stay nonignored and be clean done. Ancestor task prerequisites also gate descendants. Ignore retains records; dirty requires per-node refresh with a summary and explicit keep/reopen for done checkpoints. Use available(includeBlocked:true) for actionable blockers. Split archives old checkpoints and retains dependency edges until explicitly repaired.",
-      `Supply a budgetSeconds from 1 to ${current.state.config.maxBudgetSeconds} for each new checkpoint, split part, or legacy budget_set. Choose a smaller scope or split the work if it needs more time. The first admitted task_run starts the budget. Confidence depends on counted work, and timed-out checkpoints require a user-started forced countdown (t / Alt+t) before work can resume. Prerequisites still apply.`,
+      `Supply a budgetSeconds from 1 to ${current.state.config.maxBudgetSeconds} for each new checkpoint, split part, or legacy budget_set. Choose a smaller scope or split the work if it needs more time. The first admitted task_run starts the initial budget. Initial budget allocation leaves confidence unchanged. After timeout, budget_extend(checkpointId,budgetSeconds) allocates an additional 1–${current.state.config.maxBudgetSeconds}s and multiplies confidence by 0.6^(added seconds/900). Countdowns consume time during agent runs, including model requests and tool calls, and pause while idle. Users can also set a forced countdown with t / Alt+t. Prerequisites still apply.`,
       "Low confidence suggests a checkpoint may hide untracked work. Refine tracking when reminded; splitting preserves and distributes historical effort. Include a result summary when completing checkpoints.",
       "Independent subagents count only the delegation call; in-process nested tools inherit attribution. Submit task mutations and task_run in separate rounds, waiting for returned IDs before using them.",
       `Current summary: ${JSON.stringify(metrics(current.state))}. Use task_manage list to inspect the task tree.`,
@@ -208,7 +232,7 @@ export default function taskbus(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "task_manage", label: "Taskbus Manage", parameters: ManagementSchema,
-    description: "Manage a paged task forest. Inspect: pages(), list(taskId?,pageId?), available(pageId?,taskId?,includeBlocked?), history(id?,limit?), tools(query?). Mutate: page_create(title); task_create(title,pageId for top-level,parentId?,dependencies?,checkpoints:[{title,budgetSeconds,dependencies?}]); checkpoint_add(taskId,title,budgetSeconds,dependencies?); budget_set(checkpointId,budgetSeconds) fills a missing legacy budget once; rename(id,title); complete(checkpointId,summary); reopen(checkpointId,reason); ignore(id,ignored:boolean,reason); dependencies(id,dependencies,reason); refresh(id,summary,dependencies?,outcome?:keep|reopen); checkpoint_split(checkpointId,parts:[{title,budgetSeconds,share?,dependencies?}]); task_split(taskId,groups:[{title,checkpointIds,dependencies?}]). Each budgetSeconds is a positive integer within the session's maxBudgetSeconds (default 300). Dependencies are [{id,kind:strict|soft}]. Splits require 2+ parts/groups, all shares or none. Refresh atomically reviews/replaces edges; done checkpoints require explicit keep/reopen. Never delete nodes; inspect available blockers to plan recovery.",
+    description: "Manage a paged task forest. Inspect: pages(), list(taskId?,pageId?), available(pageId?,taskId?,includeBlocked?), history(id?,limit?), tools(query?). Mutate: page_create(title); task_create(title,pageId for top-level,parentId?,dependencies?,checkpoints:[{title,budgetSeconds,dependencies?}]); checkpoint_add(taskId,title,budgetSeconds,dependencies?); budget_set(checkpointId,budgetSeconds) fills a missing legacy budget once; budget_extend(checkpointId,budgetSeconds) starts t additional seconds after timeout and multiplies confidence by 0.6^(t/900); rename(id,title); complete(checkpointId,summary); reopen(checkpointId,reason); ignore(id,ignored:boolean,reason); dependencies(id,dependencies,reason); refresh(id,summary,dependencies?,outcome?:keep|reopen); checkpoint_split(checkpointId,parts:[{title,budgetSeconds,share?,dependencies?}]); task_split(taskId,groups:[{title,checkpointIds,dependencies?}]). Each budgetSeconds is a positive integer within the session's maxBudgetSeconds (default 300). Dependencies are [{id,kind:strict|soft}]. Splits require 2+ parts/groups, all shares or none. Refresh atomically reviews/replaces edges; done checkpoints require explicit keep/reopen. Never delete nodes; inspect available blockers to plan recovery.",
     promptSnippet: "Create and manage task trees, checkpoints, splits and execution history",
     promptGuidelines: ["Use task_manage to create a leaf task and checkpoints before executing work through task_run. Provide a result summary when using task_manage complete."],
     executionMode: "sequential",
@@ -260,6 +284,7 @@ export default function taskbus(pi: ExtensionAPI): void {
         case "task_create": change = { type: "task_created", ...params }; break;
         case "checkpoint_add": change = { type: "checkpoint_added", ...params }; break;
         case "budget_set": change = { type: "checkpoint_budget_set", id: params.checkpointId, budgetSeconds: params.budgetSeconds }; break;
+        case "budget_extend": change = { type: "checkpoint_budget_extended", id: params.checkpointId, budgetSeconds: params.budgetSeconds }; break;
         case "rename": change = { type: "renamed", ...params }; break;
         case "complete": change = { type: "checkpoint_completed", id: params.checkpointId, summary: params.summary }; break;
         case "reopen": change = { type: "checkpoint_reopened", id: params.checkpointId, reason: params.reason }; break;
@@ -363,7 +388,7 @@ export default function taskbus(pi: ExtensionAPI): void {
           ctx.ui.notify(`${checkpoint.id} time budget set to ${seconds}s`, "info");
         } else {
           target.commit({ type: "forced_countdown_started", id: checkpoint.id, seconds }, confirmedAt);
-          announceCountdown(`${checkpoint.id} started a ${seconds}s forced countdown. Prerequisites still apply.`);
+          announceCountdown(`${checkpoint.id} set a ${seconds}s forced countdown. ${target.state.countdownsPausedAt === undefined ? "Countdown started." : "Countdown resumes when the agent starts."} Prerequisites still apply.`);
         }
       }
       schedule(ctx);

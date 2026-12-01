@@ -127,7 +127,7 @@ test("navigating before initialization preserves the session's original config",
     h.handlers.get("session_start")!({}, h.ctx);
     h.setBranch([]);
     h.handlers.get("session_tree")!({}, h.ctx);
-    const entry = h.all.at(-1)!.data;
+    const entry = h.all.findLast((entry) => entry.data.event.type === "initialized")!.data;
     assert.equal(entry.event.type, "initialized");
     if (entry.event.type === "initialized") assert.equal(entry.event.config.decay, 0.91);
   } finally { rmSync(h.dir, { recursive: true }); }
@@ -180,7 +180,7 @@ test("management exposes pages, dependencies, ignore, refresh and actionable ava
   } finally { rmSync(h.dir, { recursive: true }); }
 });
 
-test("both shortcuts control a blocked checkpoint; the idle scheduler expires it and notifies the session", async ({ mock }) => {
+test("both shortcuts control a blocked checkpoint; the active scheduler expires it and notifies the session", async ({ mock }) => {
   mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   const h = harness();
   try {
@@ -200,8 +200,8 @@ test("both shortcuts control a blocked checkpoint; the idle scheduler expires it
     assert.match(h.notifications.at(-1)!, /positive integer/);
     h.answer("2");
     await toggle();
-    assert.match(h.messages.at(-1)!.content, /CP-2 started a 2s forced countdown/);
-    assert.match(h.widgets.get("taskbus").render(120).join("\n"), /blocked.*F:2\.0s/);
+    assert.match(h.messages.at(-1)!.content, /CP-2 set a 2s forced countdown.*resumes when the agent starts/);
+    assert.match(h.widgets.get("taskbus").render(120).join("\n"), /blocked.*F:0\.0s \/ 15\.0s/);
     let item = (await manage({ action: "available", includeBlocked: true }))[1];
     assert.equal(item.available, false);
     assert.match(item.blockers.join(" "), /requires strict CP-1/);
@@ -210,7 +210,10 @@ test("both shortcuts control a blocked checkpoint; the idle scheduler expires it
 
     h.interact(async (tree) => { tree.handleInput("t"); await Promise.resolve(); });
     await h.commands.get("taskbus").handler("", h.ctx);
-    assert.match(h.messages.at(-1)!.content, /started a 2s forced countdown/);
+    assert.match(h.messages.at(-1)!.content, /set a 2s forced countdown/);
+    mock.timers.tick(5000);
+    assert.match(h.widgets.get("taskbus").render(120).join("\n"), /F:0\.0s \/ 15\.0s/);
+    h.handlers.get("agent_start")!({}, h.ctx);
     const rendersBeforeTick = h.renders();
     const revisionBeforeTick = h.all.length;
     const panelText = () => h.widgets.get("taskbus").render(120).join("\n");
@@ -219,13 +222,13 @@ test("both shortcuts control a blocked checkpoint; the idle scheduler expires it
     mock.timers.tick(1);
     assert.equal(h.renders(), rendersBeforeTick + 1);
     assert.equal(h.all.length, revisionBeforeTick);
-    assert.match(panelText(), /F:1\.9s/);
+    assert.match(panelText(), /F:0\.1s \/ 15\.0s/);
     assert.match(panelText(), /Time 0\.1s \/ 35\.0s/);
     mock.timers.tick(1899);
-    assert.match(panelText(), /F:0\.1s/);
+    assert.match(panelText(), /F:2\.0s \/ 15\.0s/);
     mock.timers.tick(1);
-    assert.match(h.messages.at(-1)!.content, /CP-2 timed out/);
-    assert.match(panelText(), /0\.0s timed out/);
+    assert.match(h.messages.at(-1)!.content, /CP-2 timed out.*budget_extend.*0\.6\^\(t\/900\)/);
+    assert.match(panelText(), /2\.0s \/ 15\.0s timed out/);
     assert.match(panelText(), /Time 2\.0s \/ 35\.0s/);
     await assert.rejects(() => manage({ action: "refresh", id: "CP-2", summary: "Try" }), /timed out/);
     await toggle();
@@ -236,6 +239,40 @@ test("both shortcuts control a blocked checkpoint; the idle scheduler expires it
     assert.equal(item.checkpointId, "CP-2");
     await toggle();
     assert.match(h.messages.at(-1)!.content, /CP-2 timed out/);
+  } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
+});
+
+test("budget_extend resumes a timed-out checkpoint and shows its increased budget", async ({ mock }) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const h = harness();
+  try {
+    h.handlers.get("session_start")!({}, h.ctx);
+    const manage = async (input: unknown) => (await h.tools.get("task_manage").execute("manage", input, undefined, undefined, h.ctx)).details;
+    const run = () => h.tools.get("task_run").execute("root", { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: {} }, undefined, undefined, h.ctx);
+    await manage({ action: "task_create", pageId: "P-1", title: "Task", checkpoints: [{ title: "Work", budgetSeconds: 2 }] });
+    h.handlers.get("agent_start")!({}, h.ctx);
+    await run();
+    mock.timers.tick(2000);
+    await assert.rejects(run, /timed out.*budget_extend/);
+    await assert.rejects(() => manage({ action: "budget_extend", checkpointId: "CP-1", budgetSeconds: 301 }), /max 300/);
+    const result = await manage({ action: "budget_extend", checkpointId: "CP-1", budgetSeconds: 60 });
+    assert.match(result.notices.join(" "), /additional budget.*confidence/);
+    assert.deepEqual(result.ids, ["CP-1"]);
+    const panel = h.widgets.get("taskbus");
+    assert.match(panel.render(120).join("\n"), /2\.0s \/ 62\.0s.*pending/);
+    mock.timers.tick(100);
+    assert.match(panel.render(120).join("\n"), /2\.1s \/ 62\.0s.*pending/);
+    h.handlers.get("agent_end")!({}, h.ctx);
+    mock.timers.tick(60_000);
+    assert.match(panel.render(120).join("\n"), /2\.1s \/ 62\.0s.*pending/);
+    h.handlers.get("agent_start")!({}, h.ctx);
+    assert.equal((await run()).isError, false);
+    assert.equal(h.all.filter((entry) => entry.data.event.type === "budget_started").length, 1);
+    const done = await manage({ action: "complete", checkpointId: "CP-1", summary: "Verified" });
+    assert.equal(done.metrics.usedMs, 2100);
+    assert.equal(done.metrics.totalMs, 2100);
+    assert.match(panel.render(120).join("\n"), /2\.1s \/ 62\.0s.*done/);
+    assert.match(panel.render(120).join("\n"), /Time 2\.1s \/ 2\.1s/);
   } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
 });
 
@@ -251,6 +288,7 @@ test("first admitted gateway starts the budget and in-flight work is audited aft
     await h.shortcuts.get("alt+j").handler(h.ctx);
     h.answer("12");
     await h.shortcuts.get("alt+t").handler(h.ctx);
+    h.handlers.get("agent_start")!({}, h.ctx);
     mock.timers.tick(1000);
     h.ctx.executeTool = async () => {
       const first = { toolCallId: "root/0", parentToolCallId: "root", toolName: "read", input: {} };
@@ -322,18 +360,30 @@ test("legacy checkpoints accept one-time budgets through the shortcut or managem
   } finally { h.handlers.get("session_shutdown")!({}, h.ctx); rmSync(h.dir, { recursive: true }); }
 });
 
-test("restoring a session expires wall-clock deadlines that elapsed while closed", async ({ mock }) => {
+test("agent idle time and time spent with the session closed do not consume budget", async ({ mock }) => {
   mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   const h = harness();
   try {
     h.handlers.get("session_start")!({}, h.ctx);
     await h.tools.get("task_manage").execute("manage", { action: "task_create", pageId: "P-1", title: "Work", checkpoints: [{ title: "Short", budgetSeconds: 2 }] }, undefined, undefined, h.ctx);
+    h.handlers.get("agent_start")!({}, h.ctx);
     await h.tools.get("task_run").execute("root", { taskId: "T-1", checkpointId: "CP-1", tool: "read", args: {} }, undefined, undefined, h.ctx);
+    mock.timers.tick(500);
+    h.handlers.get("agent_end")!({}, h.ctx);
+    const panelText = () => h.widgets.get("taskbus").render(120).join("\n");
+    mock.timers.tick(3000);
+    assert.match(panelText(), /0\.5s \/ 2\.0s.*pending/);
     h.handlers.get("session_shutdown")!({}, h.ctx);
     mock.timers.tick(3000);
-    assert.equal(h.messages.filter((message) => message.content.includes("timed out")).length, 0);
     h.handlers.get("session_start")!({}, h.ctx);
+    assert.match(panelText(), /0\.5s \/ 2\.0s.*pending/);
+    assert.equal(h.messages.filter((message) => message.content.includes("timed out")).length, 0);
+    h.handlers.get("agent_start")!({}, h.ctx);
+    mock.timers.tick(1400); // The model can consume time without any tool call.
+    assert.match(panelText(), /1\.9s \/ 2\.0s.*pending/);
+    mock.timers.tick(100);
     assert.match(h.messages.at(-1)!.content, /CP-1 timed out/);
+    h.handlers.get("agent_end")!({}, h.ctx);
     h.handlers.get("session_tree")!({}, h.ctx);
     assert.equal(h.messages.filter((message) => message.content.includes("timed out")).length, 1);
     assert.equal(h.all.filter((entry) => entry.data.event.type === "checkpoints_expired").length, 1);

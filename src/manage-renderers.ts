@@ -7,7 +7,7 @@ type Metrics = { completed: number; ignored?: number; total: number; progress: n
 interface ResultDetails { ids?: string[]; notices?: string[]; metrics?: Metrics; tasks?: unknown[] }
 const labels: Record<string, string> = {
   pages: "Pages", page_create: "Created page", available: "Available work", ignore: "Updated ignore", dependencies: "Updated prerequisites", refresh: "Refreshed", list: "Task tree", history: "Task history", tools: "Available tools", task_create: "Created task",
-  checkpoint_add: "Added checkpoint", budget_set: "Set checkpoint budget", rename: "Renamed", complete: "Completed checkpoint",
+  checkpoint_add: "Added checkpoint", budget_set: "Set checkpoint budget", budget_extend: "Extended checkpoint budget", rename: "Renamed", complete: "Completed checkpoint",
   reopen: "Reopened checkpoint", checkpoint_split: "Split checkpoint", task_split: "Split task",
 };
 

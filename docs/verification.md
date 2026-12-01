@@ -2,7 +2,7 @@
 
 ## Requirement-to-evidence audit
 
-Local verification uses Pi 1.5.2 on Node.js 24.14.1. `npm run validate` passes TypeScript checking and all 108 tests. `npm run test:package` builds and installs a real local tarball and loads the installed extension through Pi (14 published files). `git diff --check` passes. CI retains the Node.js 22.19.0 / 24 matrix; remote CI is not claimed as locally executed evidence.
+Local verification uses Pi 1.5.2 on Node.js 24.14.1. `npm run validate` passes TypeScript checking and all 111 tests. `npm run test:package` builds and installs a real local tarball and loads the installed extension through Pi (14 published files). `git diff --check` passes. CI retains the Node.js 22.19.0 / 24 matrix; remote CI is not claimed as locally executed evidence.
 
 | Requirement | Implementation | Regression evidence |
 | --- | --- | --- |
@@ -25,6 +25,8 @@ Local verification uses Pi 1.5.2 on Node.js 24.14.1. `npm run validate` passes T
 | Countdown shortcuts, timer colors, aligned tree columns, per-call agent updates | `src/index.ts`, `src/view.ts` | Extension shortcut tests, dark/light and narrow-width rendering assertions, percentage-column alignment, offline Pi SDK transcript |
 | Completed elapsed time, shared confidence color, and task/page totals | `src/model.ts`, `src/view.ts` | Timer freeze/resume and replay; confidence color, branch aggregation, page switching and live updates |
 | Configurable allocation cap defaults to 300 seconds; confidence depends on effort | Configuration, tool and UI validation, and journal replay in `src/config.ts`, `src/index.ts`, `src/model.ts` | Config precedence, allocation boundaries, above-cap legacy replay, and extension integration |
+| Budget extensions add time and compound confidence cost | `budget_extend` in the tool and journal, allocation totals, and confidence | Boundary, repeated extension, split, prerequisite, replay, and management integration tests |
+| Agent idle periods pause timers; completed rows keep their allocations | Agent start/end journal events, scheduler, and separate checkpoint/aggregate displays | Fake-clock stop/resume and session restore; real SDK lifecycle; checkpoint and page totals |
 | Old checkpoints require a one-time budget before future work | `checkpoint_budget_set` journal event, work admission, `budget_set` and timer shortcut | Old-version journal replay and fake-extension migration tests |
 
 ## Independent adversarial review

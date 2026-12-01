@@ -202,6 +202,52 @@ test("forced countdown overrides the original deadline until cancelled, without 
   assert.equal(cp().status, "timed_out");
 });
 
+test("extra budget starts from approval time, accumulates cost, and replays", () => {
+  const { store, cp } = setup();
+  const extend = { type: "checkpoint_budget_extended", id: "CP-1", budgetSeconds: 120 } as const;
+  assert.equal(confidence(cp(), DEFAULT_CONFIG), 1);
+  assert.throws(() => store.commit(extend, 2000), /Only timed-out/);
+  store.commit({ type: "budget_started", id: "CP-1" }, 2000);
+  store.commit({ type: "work_recorded", taskId: "T-1", checkpointId: "CP-1", callId: "call", tool: "read", units: 1, isError: false, durationMs: 1 }, 3000);
+  store.expire(902_000);
+  assert.throws(() => store.commit({ ...extend, budgetSeconds: 901 }, 920_000), /max 900/);
+  const previous = confidence(cp(), DEFAULT_CONFIG);
+  store.commit(extend, 920_000);
+  assert.equal(cp().status, "pending");
+  assert.equal(cp().budgetSeconds, 900);
+  assert.equal(cp().extraBudgetSeconds, 120);
+  assert.equal(countdownDeadline(cp()), 1_040_000);
+  assert.equal(elapsedTimeMs(cp(), 920_000), 900_000);
+  assert.equal(confidence(cp(), DEFAULT_CONFIG), previous * 0.6 ** (120 / 900));
+  assert.equal(metrics(store.state, "T-1", 920_000).totalMs, 1_050_000);
+  assert.throws(() => store.commit(extend, 920_000), /Only timed-out/);
+  store.expire(1_040_000);
+  store.commit({ ...extend, budgetSeconds: 60 }, 1_050_000);
+  assert.equal(confidence(cp(), DEFAULT_CONFIG), previous * 0.6 ** (180 / 900));
+  store.commit({ type: "checkpoint_completed", id: "CP-1", summary: "Verified" }, 1_070_000);
+  assert.equal(cp().elapsedMs, 1_040_000);
+  assert.equal(metrics(store.state, "T-1", 1_080_000).totalMs, 1_070_000);
+  assert.throws(() => store.commit(extend, 1_080_000), /Only timed-out/);
+  assert.deepEqual(TaskStore.restore(store.history, DEFAULT_CONFIG, () => {}).state, store.state);
+});
+
+test("extra budget preserves prerequisites and distributes its confidence cost on split", () => {
+  const { store, cp } = setup();
+  const extend = { type: "checkpoint_budget_extended", id: "CP-2", budgetSeconds: 120 } as const;
+  store.commit({ type: "forced_countdown_started", id: "CP-2", seconds: 2 }, 2000);
+  store.expire(4000);
+  store.commit({ type: "ignore_changed", id: "CP-2", ignored: true, reason: "Pause work" }, 5000);
+  assert.throws(() => store.commit(extend, 5000), /ignored/);
+  store.commit({ type: "ignore_changed", id: "CP-2", ignored: false, reason: "Restore work" }, 5000);
+  store.commit(extend, 5000);
+  assert.equal(countdownDeadline(cp("CP-2")), 125_000);
+  assert.throws(() => validateTarget(store.state, "T-1", "CP-2", 5000), /requires strict/);
+  const { ids } = store.commit({ ...split, id: "CP-2", parts: split.parts.map((part) => ({ ...part })) }, 6000);
+  assert.deepEqual(ids.map((id) => cp(id).budgetPenaltySeconds), [60, 60]);
+  assert.deepEqual(ids.map((id) => cp(id).extraBudgetSeconds), [undefined, undefined]);
+  for (const id of ids) assert.equal(confidence(cp(id), DEFAULT_CONFIG), 0.6 ** (60 / 900));
+});
+
 test("blocked checkpoints expire without gaining access, and revival still requires prerequisites", () => {
   const { store, cp } = setup();
   store.commit({ type: "forced_countdown_started", id: "CP-2", seconds: 2 }, 2000);

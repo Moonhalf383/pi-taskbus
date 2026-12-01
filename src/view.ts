@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { confidenceColor } from "./config.ts";
-import { ancestors, getNode, executionBlockers, confidence, countdownDeadline, metrics, nodeState, type Checkpoint, type NodeStatus, type State, type Envelope } from "./model.ts";
+import { ancestors, getNode, executionBlockers, confidence, countdownDeadline, countdownNow, checkpointTimes, metrics, nodeState, type Checkpoint, type NodeStatus, type State, type Envelope } from "./model.ts";
 
 export interface TreeRow { id: string; parentId?: string; depth: number; kind: "task" | "checkpoint"; expandable: boolean }
 export interface ViewState { collapsed: Set<string>; selectedId?: string; query: string; manualNavigation?: boolean; pageId?: string; pageViews?: Record<string, { collapsed: Set<string>; selectedId?: string; query: string; manualNavigation?: boolean }> }
@@ -157,18 +157,17 @@ function timeoutColor(theme: Theme, text: string): string {
   return theme.style(text, { fg: { kind: "rgb", r, g, b } });
 }
 
-function checkpointTime(checkpoint: Checkpoint, theme: Theme, scoreColor: ReturnType<typeof confidenceColor>, now: number): string {
-  if (checkpoint.status === "done") return theme.fg(scoreColor, checkpoint.elapsedMs === undefined ? "—s" : duration(checkpoint.elapsedMs));
-  if (checkpoint.status === "timed_out") return timeoutColor(theme, formatSeconds(0));
+function checkpointTime(checkpoint: Checkpoint, theme: Theme, scoreColor: ReturnType<typeof confidenceColor>, now: number, paused: boolean): string {
+  const { usedMs, totalMs } = checkpointTimes(checkpoint, now);
+  const label = `${usedMs === undefined ? "—s" : duration(usedMs)} / ${totalMs === undefined ? "—s" : duration(totalMs)}`;
+  if (checkpoint.status === "done") return theme.fg(scoreColor, label);
+  if (checkpoint.status === "timed_out") return timeoutColor(theme, label);
   const deadline = countdownDeadline(checkpoint);
   const light = theme.appearance === "light";
-  const [r, g, b] = deadline === undefined
+  const [r, g, b] = deadline === undefined || paused
     ? light ? [112, 112, 112] : [160, 160, 160]
     : light ? [0, 78, 176] : [100, 175, 255];
-  const label = deadline === undefined
-    ? checkpoint.budgetSeconds === undefined ? "—s" : formatSeconds(checkpoint.budgetSeconds)
-    : `${checkpoint.forcedCountdown ? "F:" : ""}${countdownTime(deadline, now)}`;
-  return theme.style(label, { fg: { kind: "rgb", r, g, b } });
+  return theme.style(`${checkpoint.forcedCountdown ? "F:" : ""}${label}`, { fg: { kind: "rgb", r, g, b } });
 }
 
 function checkpointStatusLabel(checkpoint: Checkpoint, semantic: NodeStatus): string {
@@ -199,7 +198,7 @@ export function rowLine(state: State, row: TreeRow, view: ViewState, theme: Them
   const timedOut = checkpoint?.status === "timed_out";
   const statusStyle = (text: string) => timedOut ? timeoutColor(theme, text) : theme.fg(statusColor, text);
   const status = timedOut ? "◷" : semantic.certainty === "ignored" ? "⊘" : semantic.dirty ? "!" : checkpoint ? (done ? "✓" : "○") : row.expandable ? (view.query || !view.collapsed.has(row.id) ? "▾" : "▸") : "·";
-  const timer = checkpoint ? checkpointTime(checkpoint, theme, scoreColor, now) : theme.fg("muted", timeTotals(stat!, true));
+  const timer = checkpoint ? checkpointTime(checkpoint, theme, scoreColor, countdownNow(state, now), state.countdownsPausedAt !== undefined) : theme.fg("muted", timeTotals(stat!, true));
   const marker = selected ? roleColor(theme, "focus", ">") : theme.fg("dim", " ");
   const indent = "  ".repeat(Math.min(row.depth, Math.max(0, Math.floor(width / 6))));
   const titleColor = "text";
@@ -375,7 +374,7 @@ export class TaskTreeComponent implements Component, Focusable {
       for (const blocker of dependency.blockers) detailLines.push(`Blocked: ${safeText(blocker)}`);
       if (checkpoint) {
         const deadline = countdownDeadline(checkpoint);
-        detailLines.push(`Budget: ${checkpoint.budgetSeconds === undefined ? "missing (t to set)" : formatSeconds(checkpoint.budgetSeconds)}${deadline === undefined ? "" : ` · ${checkpoint.forcedCountdown ? "Forced countdown" : "Remaining"}: ${countdownTime(deadline, now)}`}`);
+        detailLines.push(`Budget: ${checkpoint.budgetSeconds === undefined ? "missing (t to set)" : formatSeconds(checkpoint.budgetSeconds + (checkpoint.extraBudgetSeconds ?? 0))}${deadline === undefined ? "" : ` · ${checkpoint.forcedCountdown ? "Forced countdown" : "Remaining"}${state.countdownsPausedAt === undefined ? "" : " (paused)"}: ${countdownTime(deadline, countdownNow(state, now))}`}`);
         if (checkpoint.status === "done") detailLines.push(`Completed in: ${checkpoint.elapsedMs === undefined ? "unknown" : duration(checkpoint.elapsedMs)}`);
         if (checkpoint.status === "timed_out") detailLines.push(`Elapsed at timeout: ${checkpoint.elapsedMs === undefined ? "unknown" : duration(checkpoint.elapsedMs)}`);
         detailLines.push(`Status ${checkpoint.status === "timed_out" ? "timed out" : checkpoint.status} · Effort ${Number(checkpoint.effort.toFixed(3))} · Confidence ${percent(confidence(checkpoint, state.config))}${checkpoint.sourceId ? ` · Split from ${checkpoint.sourceId}` : ""}${semantic.dirty ? " · !dirty" : ""}${semantic.certainty === "ignored" ? " · ignored" : ""}`);

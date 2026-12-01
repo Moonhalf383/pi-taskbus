@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.4]
+
+Checkpoint rows show used time against the full allocation. Task and page totals use actual elapsed time for completed checkpoints. Timers pause whenever the agent loop stops. The agent can request more time after a timeout using `budget_extend`; adding `t` seconds multiplies the checkpoint’s confidence by `0.6^(t/900)`.
+
 ## [0.1.3]
 
 Checkpoint countdowns in both task trees now refresh every 100 ms and show tenths of a second. Timed-out checkpoint details show elapsed time, which remains included in task and page totals.

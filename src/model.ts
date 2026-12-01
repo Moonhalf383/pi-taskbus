@@ -33,6 +33,8 @@ export interface Checkpoint extends NodeFields {
   title: string;
   status: "pending" | "done" | "archived" | "timed_out";
   budgetSeconds?: number;
+  extraBudgetSeconds?: number;
+  budgetPenaltySeconds?: number;
   budgetDeadline?: number;
   forcedCountdown?: { deadline: number; fromTimeout: boolean };
   elapsedMs?: number;
@@ -47,6 +49,7 @@ export interface Checkpoint extends NodeFields {
 export interface State {
   version: 1;
   revision: number;
+  countdownsPausedAt?: number;
   config: TaskbusConfig;
   roots: string[];
   pages: Page[];
@@ -73,13 +76,16 @@ export type Event =
   | { type: "checkpoint_split"; id: string; parts: Part[] }
   | { type: "task_split"; taskId: string; groups: TaskGroup[] }
   | { type: "checkpoint_budget_set"; id: string; budgetSeconds: number }
+  | { type: "checkpoint_budget_extended"; id: string; budgetSeconds: number }
   | { type: "budget_started"; id: string }
   | { type: "forced_countdown_started"; id: string; seconds: number }
   | { type: "forced_countdown_cancelled"; id: string }
   | { type: "checkpoints_expired"; ids: string[] }
+  | { type: "countdowns_paused" }
+  | { type: "countdowns_resumed" }
   | { type: "work_recorded"; taskId: string; checkpointId: string; callId: string; tool: string; units: 0 | 1; isError: boolean; durationMs: number };
-const JOURNAL_SEMANTICS = 5;
-type JournalSemantics = 1 | 2 | 3 | 4 | typeof JOURNAL_SEMANTICS;
+const JOURNAL_SEMANTICS = 7;
+type JournalSemantics = 1 | 2 | 3 | 4 | 5 | 6 | typeof JOURNAL_SEMANTICS;
 export interface Envelope {
   version: 1;
   semantics?: Exclude<JournalSemantics, 1>;
@@ -127,7 +133,10 @@ export function getCheckpoint(state: State, id: string): Checkpoint {
   return checkpoint;
 }
 export function confidence(checkpoint: Checkpoint, config: TaskbusConfig): number {
-  return config.decay ** checkpoint.effort;
+  return config.decay ** checkpoint.effort * 0.6 ** ((checkpoint.budgetPenaltySeconds ?? 0) / 900);
+}
+export function countdownNow(state: State, now = Date.now()): number {
+  return state.countdownsPausedAt ?? now;
 }
 export function countdownDeadline(checkpoint: Checkpoint): number | undefined {
   return checkpoint.status === "pending" ? checkpoint.forcedCountdown?.deadline ?? checkpoint.budgetDeadline : undefined;
@@ -138,6 +147,12 @@ export function secondsRemaining(deadline: number, now = Date.now()): number {
 export function elapsedTimeMs(checkpoint: Checkpoint, now: number): number {
   const end = Math.min(now, countdownDeadline(checkpoint) ?? now);
   return (checkpoint.elapsedMs ?? 0) + (checkpoint.timingSince === undefined ? 0 : Math.max(0, end - checkpoint.timingSince));
+}
+export function checkpointTimes(checkpoint: Checkpoint, now: number): { usedMs?: number; totalMs?: number } {
+  return {
+    usedMs: checkpoint.status === "done" ? checkpoint.elapsedMs : elapsedTimeMs(checkpoint, now),
+    totalMs: checkpoint.budgetSeconds === undefined ? undefined : (checkpoint.budgetSeconds + (checkpoint.extraBudgetSeconds ?? 0)) * 1000,
+  };
 }
 function startTiming(checkpoint: Checkpoint, now: number): void {
   if ((countdownDeadline(checkpoint) ?? -Infinity) > now) checkpoint.timingSince ??= now;
@@ -152,7 +167,7 @@ function isDue(checkpoint: Checkpoint, now: number): boolean {
 }
 function assertNotTimedOut(checkpoint: Checkpoint, now: number): void {
   if (checkpoint.status === "timed_out" || isDue(checkpoint, now)) {
-    throw new Error(`${checkpoint.id} is timed out; only the user can restart it with a forced countdown (t / Alt+t)`);
+    throw new Error(`${checkpoint.id} is timed out; use task_manage budget_extend or start a user-forced countdown (t / Alt+t)`);
   }
 }
 function boundCheckpoint(state: State, taskId: string, checkpointId: string): Checkpoint {
@@ -166,7 +181,7 @@ function missingBudgetMessage(id: string): string {
 }
 export function validateTarget(state: State, taskId: string, checkpointId: string, now = Date.now()): void {
   const checkpoint = boundCheckpoint(state, taskId, checkpointId);
-  assertNotTimedOut(checkpoint, now);
+  assertNotTimedOut(checkpoint, countdownNow(state, now));
   validateWorkEligibility(state, checkpoint, true);
 }
 function validateWorkEligibility(state: State, checkpoint: Checkpoint, requireBudget = false): void {
@@ -207,7 +222,8 @@ function reminders(state: State, checkpoint: Checkpoint): string[] {
 }
 
 /** Transitions clone first, so validation failures leave the committed state intact. */
-export function transition(previous: State, event: Event, semantics: JournalSemantics = JOURNAL_SEMANTICS, now = Date.now()): Transition {
+export function transition(previous: State, event: Event, semantics: JournalSemantics = JOURNAL_SEMANTICS, wallNow = Date.now()): Transition {
+  const now = countdownNow(previous, wallNow);
   const legacy = semantics === 1;
   const state = structuredClone(previous);
   const notices: string[] = [];
@@ -301,10 +317,16 @@ export function transition(previous: State, event: Event, semantics: JournalSema
       delete source.forcedCountdown;
       source.replacementIds = [];
       let remaining = source.effort;
+      let remainingPenalty = source.budgetPenaltySeconds ?? 0;
       for (const [index, part] of event.parts.entries()) {
         const effort = index === event.parts.length - 1 ? Math.max(0, remaining) : source.effort * (shares[index] / total);
         remaining -= effort;
         const child = addCheckpoint(state, task, { ...part, dependencies: part.dependencies ?? source.dependencies }, semantics, effort, source.id);
+        if (source.budgetPenaltySeconds) {
+          const penalty = index === event.parts.length - 1 ? Math.max(0, remainingPenalty) : source.budgetPenaltySeconds * (shares[index] / total);
+          remainingPenalty -= penalty;
+          child.budgetPenaltySeconds = penalty;
+        }
         child.ignored = source.ignored;
         child.dirtyReasons = structuredClone(source.dirtyReasons ?? []);
         source.replacementIds.push(child.id);
@@ -394,6 +416,22 @@ export function transition(previous: State, event: Event, semantics: JournalSema
       checkpoint.budgetSeconds = validateBudgetSeconds(event.budgetSeconds, semantics >= 5 ? state.config.maxBudgetSeconds : MAX_BUDGET_SECONDS);
       break;
     }
+    case "checkpoint_budget_extended": {
+      if (semantics < 6) throw new Error("Budget extensions require journal semantics 6");
+      const checkpoint = getCheckpoint(state, event.id);
+      if (checkpoint.status !== "timed_out") throw new Error("Only timed-out checkpoints can request additional budget");
+      if (nodeState(state, checkpoint.id).certainty === "ignored") throw new Error("Restore ignored checkpoint before requesting additional budget");
+      if (checkpoint.budgetSeconds === undefined) throw new Error(missingBudgetMessage(checkpoint.id));
+      const seconds = validateBudgetSeconds(event.budgetSeconds, state.config.maxBudgetSeconds);
+      checkpoint.extraBudgetSeconds = (checkpoint.extraBudgetSeconds ?? 0) + seconds;
+      checkpoint.budgetPenaltySeconds = (checkpoint.budgetPenaltySeconds ?? 0) + seconds;
+      checkpoint.budgetDeadline = now + seconds * 1000;
+      checkpoint.status = "pending";
+      startTiming(checkpoint, now);
+      ids.push(checkpoint.id);
+      notices.push(`${checkpoint.id} received ${seconds}s of additional budget. ${state.countdownsPausedAt === undefined ? "Countdown started" : "Countdown pauses until the agent starts"}; confidence is ${(confidence(checkpoint, state.config) * 100).toFixed(1)}%. Prerequisites still apply.`);
+      break;
+    }
     case "budget_started": {
       const checkpoint = getCheckpoint(state, event.id);
       validateTarget(state, checkpoint.taskId, checkpoint.id, now);
@@ -422,6 +460,22 @@ export function transition(previous: State, event: Event, semantics: JournalSema
       startTiming(checkpoint, now);
       break;
     }
+    case "countdowns_paused": {
+      state.countdownsPausedAt ??= wallNow;
+      break;
+    }
+    case "countdowns_resumed": {
+      if (state.countdownsPausedAt === undefined) break;
+      const idleMs = Math.max(0, wallNow - state.countdownsPausedAt);
+      for (const checkpoint of Object.values(state.checkpoints)) {
+        if (checkpoint.status === "archived" || checkpoint.status === "timed_out") continue;
+        if (checkpoint.budgetDeadline !== undefined) checkpoint.budgetDeadline += idleMs;
+        if (checkpoint.forcedCountdown) checkpoint.forcedCountdown.deadline += idleMs;
+        if (checkpoint.timingSince !== undefined) checkpoint.timingSince += idleMs;
+      }
+      delete state.countdownsPausedAt;
+      break;
+    }
     case "checkpoints_expired": {
       for (const id of event.ids) {
         const checkpoint = getCheckpoint(state, id);
@@ -442,7 +496,7 @@ export function transition(previous: State, event: Event, semantics: JournalSema
       break;
     }
   }
-  if (!legacy) {
+  if (!legacy && event.type !== "countdowns_paused" && event.type !== "countdowns_resumed") {
     const assignments = event.type === "task_created" || event.type === "checkpoint_added" || event.type === "checkpoint_split" || event.type === "task_split" ? ids : event.type === "dependencies_changed" || event.type === "node_refreshed" ? [event.id] : [];
     for (const id of assignments) {
       validateDependencies(state, id);
@@ -475,6 +529,7 @@ export function metrics(state: State, taskId?: string, now = Date.now()): Metric
   const checkpoints = checkpointIds(state, taskId).map((id) => state.checkpoints[id]);
   let completed = 0, ignored = 0, effort = 0, weighted = 0, weights = 0, lowest = 1, lowCount = 0, unplanned = 0;
   let usedMs = 0, totalMs = 0, unknownTimeCount = 0;
+  const timerNow = countdownNow(state, now);
   for (const checkpoint of checkpoints) {
     const score = confidence(checkpoint, state.config);
     const weight = Math.max(1, checkpoint.effort);
@@ -486,10 +541,11 @@ export function metrics(state: State, taskId?: string, now = Date.now()): Metric
     weights += weight;
     lowest = Math.min(lowest, score);
     if (state.config.thresholds.some((threshold) => score < threshold.below)) lowCount++;
-    const planned = checkpoint.status === "done" ? checkpoint.elapsedMs : checkpoint.budgetSeconds === undefined ? undefined : checkpoint.budgetSeconds * 1000;
-    usedMs += elapsedTimeMs(checkpoint, now);
-    totalMs += planned ?? 0;
-    if (planned === undefined) unknownTimeCount++;
+    const time = checkpointTimes(checkpoint, timerNow);
+    const total = checkpoint.status === "done" ? time.usedMs : time.totalMs;
+    usedMs += time.usedMs ?? 0;
+    totalMs += total ?? 0;
+    if (total === undefined) unknownTimeCount++;
   }
   const stack = taskId ? [taskId] : [...state.roots];
   while (stack.length) {
@@ -510,7 +566,7 @@ export function affectedTasks(state: State, event: Event): string[] {
     case "ignore_changed": case "node_refreshed": case "dependencies_changed":
       return [state.tasks[event.id]?.id ?? getCheckpoint(state, event.id).taskId];
     case "renamed": return state.pages.some((page) => page.id === event.id) ? [] : [state.tasks[event.id]?.id ?? getCheckpoint(state, event.id).taskId];
-    case "checkpoint_completed": case "checkpoint_reopened": case "checkpoint_split": case "checkpoint_budget_set": return [getCheckpoint(state, event.id).taskId];
+    case "checkpoint_completed": case "checkpoint_reopened": case "checkpoint_split": case "checkpoint_budget_set": case "checkpoint_budget_extended": return [getCheckpoint(state, event.id).taskId];
     default: return [];
   }
 }
@@ -534,7 +590,7 @@ export class TaskStore {
     this.state = initialState(config);
   }
   expire(now = Date.now()): string[] {
-    const ids = Object.values(this.state.checkpoints).filter((checkpoint) => isDue(checkpoint, now)).map(({ id }) => id);
+    const ids = Object.values(this.state.checkpoints).filter((checkpoint) => isDue(checkpoint, countdownNow(this.state, now))).map(({ id }) => id);
     if (ids.length) this.commit({ type: "checkpoints_expired", ids }, now);
     return ids;
   }
@@ -554,7 +610,7 @@ export class TaskStore {
     const store = new TaskStore(fallback, persist);
     for (const raw of entries) {
       const envelope = raw as Envelope;
-      if (!envelope || envelope.version !== 1 || (envelope.semantics !== undefined && envelope.semantics !== 2 && envelope.semantics !== 3 && envelope.semantics !== 4 && envelope.semantics !== JOURNAL_SEMANTICS) || envelope.revision !== store.state.revision + 1 || !envelope.event) {
+      if (!envelope || envelope.version !== 1 || (envelope.semantics !== undefined && envelope.semantics !== 2 && envelope.semantics !== 3 && envelope.semantics !== 4 && envelope.semantics !== 5 && envelope.semantics !== 6 && envelope.semantics !== JOURNAL_SEMANTICS) || envelope.revision !== store.state.revision + 1 || !envelope.event) {
         throw new Error("Invalid Taskbus session journal version or revision");
       }
       const now = (envelope.semantics ?? 1) >= 3 ? Date.parse(envelope.timestamp) : 0;
@@ -729,7 +785,7 @@ export function executionBlockers(state: State, id: string, requireBudget = true
   if (status.certainty === "ignored") reasons.push(`${id} is ignored`);
   const checkpoint = state.checkpoints[id];
   if (checkpoint?.status === "done") reasons.push(`${id} is done; reopen before work`);
-  if (checkpoint?.status === "timed_out") reasons.push(`${id} is timed out; only a user-forced countdown can restart it`);
+  if (checkpoint?.status === "timed_out") reasons.push(`${id} is timed out; use task_manage budget_extend or a user-forced countdown`);
   if (requireBudget && checkpoint && (checkpoint.status === "pending" || checkpoint.status === "timed_out") && checkpoint.budgetSeconds === undefined) reasons.push(missingBudgetMessage(id));
   for (const key of [id, ...ancestors(state, id)]) {
     if (getNode(state, key).dirtyReasons?.length) reasons.push(`${key} is dirty; refresh required`);

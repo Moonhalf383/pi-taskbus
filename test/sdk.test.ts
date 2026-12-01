@@ -104,6 +104,8 @@ test("real Pi SDK enforces attribution and executes built-in and nested tools of
     assert.match(JSON.stringify(results.find((message) => message.toolCallId === "modelonly")!.content), /model-only/);
     const entries = manager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === ENTRY_TYPE).map((entry) => entry.type === "custom" ? entry.data : undefined);
     const restored = TaskStore.restore(entries, DEFAULT_CONFIG, () => {});
+    assert.ok(restored.history.some((entry) => entry.event.type === "countdowns_resumed"));
+    assert.equal(typeof restored.state.countdownsPausedAt, "number");
     assert.equal(restored.state.checkpoints["CP-1"].effort, 1);
     assert.equal(restored.state.checkpoints["CP-2"].effort, 3);
     assert.equal(results.find((message) => message.toolCallId === "late")!.isError, false);

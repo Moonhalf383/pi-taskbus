@@ -21,9 +21,9 @@ Run `/taskbus json` to inspect state, `/taskbus history` to inspect recent event
 
 ## Countdown controls
 
-Unstarted checkpoints show their budget in gray. Countdown time is blue, with `F:` for a forced countdown. A completed checkpoint shows elapsed time in its confidence color. Purple `0.0s` marks a timeout. Task rows and page summaries show time used and total time.
+Each checkpoint row shows `used / allocated`, including any extensions in the allocation. Running rows are blue, unstarted or paused timers are gray, and timeouts are purple. `F:` marks a user-forced timer. Completed rows use the checkpoint’s confidence color. In task and page totals, completed checkpoints contribute actual elapsed time to both sides. Select a row and open its details to see the remaining countdown or the pause state.
 
-- **Missing budget (`—s`):** Select the checkpoint, press the timer shortcut, and enter a duration in seconds. The agent can also use `budget_set`. A backfilled budget starts on the first admitted work call.
+- **Missing budget (`—s`):** Select the checkpoint, press the timer shortcut, and enter a duration in seconds. The agent can also use `budget_set`. A backfilled budget starts on the first admitted work call. Model requests and tools count toward elapsed time; waiting between agent runs does not.
 - **Forced countdown:** Select an unfinished or timed-out checkpoint with a budget. Press the timer shortcut and enter a duration. Press it again to cancel. Cancelling restores the ordinary deadline: if that deadline has passed or the checkpoint was revived from timeout, it returns to the timed-out state. Prerequisites still determine whether work can run.
 
 ## Agent tools
@@ -62,9 +62,12 @@ Use the returned IDs in a separate `task_run` call. The `args` object is the ori
 | Inspect | `pages`, `available(pageId?, taskId?, includeBlocked?)`, `list(taskId?, pageId?)`, `history(id?, limit?)`, `tools(query?)` |
 | Plan | `page_create(title)`, `task_create(title, checkpoints, pageId?, parentId?, dependencies?)`, `checkpoint_add(taskId, title, budgetSeconds, dependencies?)`, `rename(id, title)` |
 | Backfill a budget | `budget_set(checkpointId, budgetSeconds)` |
+| Request time after a timeout | `budget_extend(checkpointId, budgetSeconds)` |
 | Review | `ignore(id, ignored, reason)`, `dependencies(id, dependencies, reason)`, `refresh(id, summary, dependencies?, outcome?)` |
 | Record outcomes | `complete(checkpointId, summary)`, `reopen(checkpointId, reason)` |
 | Refine | `checkpoint_split(checkpointId, parts)`, `task_split(taskId, groups)` |
+
+`budget_extend` adds `budgetSeconds` to a timed-out checkpoint's allocation and starts a new countdown during the agent run. Each request must be within `maxBudgetSeconds` (300 by default). Adding `t` seconds multiplies the current confidence by `0.6^(t/900)`. For example, `{ "action": "budget_extend", "checkpointId": "CP-1", "budgetSeconds": 60 }` adds one minute and retains about 96.7% of the previous confidence. Initial allocations and user-forced countdowns carry no extension penalty.
 
 A prerequisite is an object such as `{ "id": "T-1", "kind": "strict" }`; `kind` is `strict` or `soft`. Ask for `available` with `includeBlocked: true` to see why work is blocked. Refreshing a completed checkpoint requires `outcome: "keep"` or `outcome: "reopen"`.
 

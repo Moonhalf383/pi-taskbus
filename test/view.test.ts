@@ -207,7 +207,7 @@ test("checkpoint status starts and timer ends share columns without padding task
     const lines = component.render(110).map(stripTerminalSequences).filter((line) => /CP-\d/.test(line));
     assert.equal(lines.length, 5);
     const timerEnds = new Set(lines.map((line) => {
-      const match = /(300\.0s|1\.5s|0\.0s|20\.0s|F:6\.0s) (pending|done|timed out|ignored)( +)C:100%/.exec(line);
+      const match = /((?:F:)?\d+\.\ds \/ \d+\.\ds) (pending|done|timed out|ignored)( +)C:100%/.exec(line);
       assert.ok(match, line);
       assert.equal(match[2].length + match[3].length, "timed out".length + 2);
       return visibleWidth(line.slice(0, match.index)) + match[1].length;
@@ -223,7 +223,7 @@ test("pending-only trees leave exactly two spaces between status and confidence"
   for (const tree of [component, panel]) {
     const lines = tree.render(110).map(stripTerminalSequences).filter((line) => /CP-\d/.test(line));
     assert.ok(lines.length);
-    for (const line of lines) assert.match(line, /120\.0s pending  C:100%/);
+    for (const line of lines) assert.match(line, /0\.0s \/ 120\.0s pending  C:100%/);
   }
 });
 
@@ -239,15 +239,15 @@ test("both trees show unstarted budgets in gray, completed duration in confidenc
     const rows = (widget: typeof panel | typeof full) => widget.render(110).filter((line) => stripTerminalSequences(line).includes("CP-"));
     for (const component of [panel, full]) {
       const [first, second] = rows(component);
-      assert.ok(first.includes(`\x1b[38;2;${gray}m120.0s`));
-      assert.match(second, /\x1b\[32m0\.3s.*\x1b\[32mC:100%/);
+      assert.ok(first.includes(`\x1b[38;2;${gray}m0.0s / 120.0s`));
+      assert.match(second, /\x1b\[32m0\.3s \/ 120\.0s.*\x1b\[32mC:100%/);
     }
     store.commit({ type: "forced_countdown_started", id: "CP-1", seconds: 9 });
     for (const component of [panel, full]) {
       const [first, second] = rows(component);
-      assert.ok(first.includes(`\x1b[38;2;${blue}mF:9.0s`));
-      assert.match(second, /\x1b\[32m0\.3s.*\x1b\[32mC:100%/);
-      assert.ok(component.render(32).some((line) => line.includes(`\x1b[38;2;${blue}mF:9.0s`)));
+      assert.ok(first.includes(`\x1b[38;2;${blue}mF:0.0s / 120.0s`));
+      assert.match(second, /\x1b\[32m0\.3s \/ 120\.0s.*\x1b\[32mC:100%/);
+      assert.ok(component.render(32).some((line) => line.includes(`\x1b[38;2;${blue}mF:0.0s / 120.0s`)));
     }
     store.commit({ type: "forced_countdown_cancelled", id: "CP-1" });
   }
@@ -265,7 +265,7 @@ test("timed-out rows use distinct purple markers in the panel and full tree", ()
     for (const component of [panel, full]) {
       const text = component.render(110).join("\n");
       assert.ok(text.includes(`\x1b[38;2;${purple}mtimed out`));
-      assert.ok(text.includes(`\x1b[38;2;${purple}m0.0s`));
+      assert.ok(text.includes(`\x1b[38;2;${purple}m1.0s / 120.0s`));
       assert.ok(component.render(32).join("\n").includes(`\x1b[38;2;${purple}m◷ timed out`));
     }
   }

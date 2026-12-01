@@ -17,7 +17,7 @@ Restart Pi or run `/reload`. Ask the agent: “Plan this work in checkpoints, gi
 ## What to look for
 
 - **Progress:** The tree above the editor shows tasks, checkpoints, and active work. Open `/taskbus` for the full tree, including blockers and completion summaries.
-- **Time budgets:** A checkpoint’s countdown starts on first use. The default maximum budget is 300 seconds. Tasks and pages show used and total time. A timed-out checkpoint turns purple and needs a user-started countdown before work can resume.
+- **Time budgets:** Checkpoints, tasks, and pages show used and total time. Timers run while the agent thinks or calls tools and pause when it stops. The default allocation limit is 300 seconds. After a timeout, the agent can request more time at a confidence cost.
 - **Prerequisites:** Tasks and checkpoints can wait for earlier work. If a prerequisite changes, affected work is marked for review.
 - **Confidence:** A falling score is a signal to split a checkpoint into smaller steps. It measures how much work a checkpoint is covering; verification comes from the checkpoint’s result.
 
