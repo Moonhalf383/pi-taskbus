@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { confidenceColor } from "./config.ts";
-import { ancestors, getNode, executionBlockers, confidence, countdownDeadline, countdownNow, checkpointTimes, metrics, nodeState, type Checkpoint, type NodeStatus, type State, type Envelope } from "./model.ts";
+import { ancestors, getNode, executionBlockers, confidence, countdownDeadline, countdownNow, checkpointChanges, checkpointTimes, describeRequirement, metrics, nodeState, unmetRequirements, type Checkpoint, type Event, type NodeStatus, type State, type Envelope } from "./model.ts";
 
 export interface TreeRow { id: string; parentId?: string; depth: number; kind: "task" | "checkpoint"; expandable: boolean }
 export interface ViewState { collapsed: Set<string>; selectedId?: string; query: string; manualNavigation?: boolean; pageId?: string; pageViews?: Record<string, { collapsed: Set<string>; selectedId?: string; query: string; manualNavigation?: boolean }> }
@@ -152,6 +152,33 @@ function dependencyPresentation(state: State, id: string) {
   return { edges, blockers, label: edges.length ? `←${references.join(",")}${edges.length > 2 ? ` +${edges.length - 2}` : ""}` : "" };
 }
 
+export interface ChangeStat { added: number; removed: number }
+/** One journal pass accumulates per-checkpoint line totals; O(history) instead of O(rows × history) per render. */
+export function changeBars(history: readonly Envelope[], rows: TreeRow[]): Map<string, ChangeStat> {
+  const map = new Map<string, ChangeStat>();
+  const wanted = new Set(rows.filter((row) => row.kind === "checkpoint").map((row) => row.id));
+  if (!wanted.size) return map;
+  for (const envelope of history) {
+    const event = envelope.event;
+    if (event.type !== "work_recorded" || !event.files?.length || !wanted.has(event.checkpointId)) continue;
+    const stat = map.get(event.checkpointId) ?? { added: 0, removed: 0 };
+    stat.added += event.addedLines ?? 0;
+    stat.removed += event.removedLines ?? 0;
+    map.set(event.checkpointId, stat);
+  }
+  for (const [id, stat] of map) if (!stat.added && !stat.removed) map.delete(id);
+  return map;
+}
+/** Git-diffstat-style bar: log-scaled width (1–8) reflecting change size, split proportionally like git. */
+export function changeBar(stat: ChangeStat, theme: Theme): string {
+  const total = stat.added + stat.removed;
+  if (!total) return "";
+  const width = Math.min(8, Math.ceil(Math.log2(total + 1)) + 1);
+  let plus = Math.min(width, Math.max(stat.added ? 1 : 0, Math.round((stat.added / total) * width)));
+  if (stat.removed && width - plus < 1) plus = width - 1;
+  const minus = stat.removed ? Math.max(1, width - plus) : 0;
+  return theme.fg("success", "+".repeat(plus)) + theme.fg("error", "-".repeat(minus));
+}
 function timeoutColor(theme: Theme, text: string): string {
   const [r, g, b] = theme.appearance === "light" ? [100, 40, 160] : [195, 153, 255];
   return theme.style(text, { fg: { kind: "rgb", r, g, b } });
@@ -183,7 +210,45 @@ function checkpointStatusWidth(state: State, rows: TreeRow[]): number {
   return width;
 }
 
-export function rowLine(state: State, row: TreeRow, view: ViewState, theme: Theme, width: number, now = Date.now(), statusWidth?: number): string {
+/** One-line human summary for the details history; raw JSON stays in /taskbus history. */
+export function eventSummary(event: Event): string {
+  const trim = (value: string, max = 60): string => (value.length <= max ? value : value.slice(0, max - 1) + "…");
+  const base = (path: string): string => path.split(/[\\/]/).pop() ?? path;
+  switch (event.type) {
+    case "work_recorded": {
+      const lines = event.addedLines !== undefined ? ` · +${event.addedLines} -${event.removedLines}` : "";
+      const files = event.files?.length ? ` · ${base(event.files[0])}${event.files.length > 1 ? ` (+${event.files.length - 1} files)` : ""}` : "";
+      return `${event.tool}${event.units ? "" : " (audit)"} · ${event.durationMs}ms${lines}${files}`;
+    }
+    case "checkpoint_completed": return `completed · ${trim(event.summary)}`;
+    case "checkpoint_reopened": return `reopened · ${trim(event.reason)}`;
+    case "requirements_changed": {
+      const rules = Array.isArray(event.requirements) ? event.requirements : [event.requirements];
+      return rules.length ? `requirements: ${rules.length} rule${rules.length === 1 ? "" : "s"} set` : "requirements cleared";
+    }
+    case "dependencies_changed": {
+      const deps = event.dependencies ?? [];
+      return deps.length ? `deps: ${deps.map((edge) => `${edge.kind} ${edge.id}`).join(", ")}` : "deps cleared";
+    }
+    case "ignore_changed": return `${event.ignored ? "ignored" : "restored"} · ${trim(event.reason)}`;
+    case "checkpoint_budget_set": return `budget: ${event.budgetSeconds}s`;
+    case "checkpoint_budget_extended": return `budget: +${event.budgetSeconds}s (extend)`;
+    case "budget_started": return "budget started";
+    case "renamed": return `renamed: ${trim(event.title, 40)}`;
+    case "checkpoint_split": return `split into ${event.parts.length} parts`;
+    case "task_split": return `split into ${event.groups.length} child tasks`;
+    case "task_created": return `task created · ${event.checkpoints.length} checkpoint${event.checkpoints.length === 1 ? "" : "s"}`;
+    case "checkpoint_added": return "checkpoint added";
+    case "page_created": return "page created";
+    case "node_refreshed": return `refreshed · ${trim(event.summary)}`;
+    case "checkpoints_expired": return `expired: ${event.ids.join(", ")}`;
+    case "countdowns_paused": return "countdowns paused";
+    case "countdowns_resumed": return "countdowns resumed";
+    case "enabled_changed": return event.enabled ? "taskbus enabled" : "taskbus disabled";
+    default: return `${event.type} · ${trim(JSON.stringify(event), 80)}`;
+  }
+}
+export function rowLine(state: State, row: TreeRow, view: ViewState, theme: Theme, width: number, now = Date.now(), statusWidth?: number, changes?: Map<string, ChangeStat>): string {
   const checkpoint = row.kind === "checkpoint" ? state.checkpoints[row.id] : undefined;
   const task = row.kind === "task" ? state.tasks[row.id] : undefined;
   const stat = task ? metrics(state, task.id, now) : undefined;
@@ -202,7 +267,9 @@ export function rowLine(state: State, row: TreeRow, view: ViewState, theme: Them
   const marker = selected ? roleColor(theme, "focus", ">") : theme.fg("dim", " ");
   const indent = "  ".repeat(Math.min(row.depth, Math.max(0, Math.floor(width / 6))));
   const titleColor = "text";
-  const title = `${marker} ${indent}${statusStyle(status)} ${(selected ? roleColor(theme, "focus", row.id) : theme.fg("muted", row.id))} ${dependencyText}${theme.fg(titleColor, safeText((checkpoint ?? task)!.title))}`;
+  const bar = checkpoint && changes?.get(row.id);
+  const barText = bar ? `${changeBar(bar, theme)} ${bar.added + bar.removed}` : "";
+  const title = `${marker} ${indent}${statusStyle(status)} ${(selected ? roleColor(theme, "focus", row.id) : theme.fg("muted", row.id))} ${dependencyText}${theme.fg(titleColor, safeText((checkpoint ?? task)!.title))}${barText ? " " + theme.fg("muted", barText) : ""}`;
   const scoreText = theme.fg(scoreColor, `C:${percent(score).padEnd(4)}`);
   const identity = checkpoint ? checkpointStatusLabel(checkpoint, semantic) : "";
   const statusText = checkpoint
@@ -241,7 +308,7 @@ export class CountdownPrompt implements Component, Focusable {
 
 export class TaskPanelComponent implements Component {
   constructor(
-    private readonly source: { state(): State | undefined; activeTasks(): string[]; failure(): string | undefined },
+    private readonly source: { state(): State | undefined; activeTasks(): string[]; failure(): string | undefined; history?(): readonly Envelope[] },
     private readonly view: ViewState,
     private readonly theme: Theme,
     private readonly terminalHeight: () => number,
@@ -271,13 +338,14 @@ export class TaskPanelComponent implements Component {
     let start = Math.max(0, focus - Math.floor(capacity / 2));
     start = Math.min(start, Math.max(0, rows.length - capacity));
     const lines = [summaryLine(stat, this.theme)];
+    const changes = this.source.history ? changeBars(this.source.history(), rows) : undefined;
     if (height <= 4) {
       const row = rows[focus];
-      return framedLines([row ? rowLine(state, row, panelView, this.theme, innerWidth, now, statusWidth) : lines[0], lines[0]], `Taskbus · Task tree · ${timeTotals(stat, true)} · ${pageTitle(state, this.view)}`, this.theme, width, height);
+      return framedLines([row ? rowLine(state, row, panelView, this.theme, innerWidth, now, statusWidth, changes) : lines[0], lines[0]], `Taskbus · Task tree · ${timeTotals(stat, true)} · ${pageTitle(state, this.view)}`, this.theme, width, height);
     }
     if (!rows.length) lines.push(this.theme.fg("muted", "No tasks yet. Use task_manage to create tasks and checkpoints."));
     else for (const row of rows.slice(start, start + capacity)) {
-      const rendered = rowLine(state, row, panelView, this.theme, Math.max(0, innerWidth - 2), now, statusWidth);
+      const rendered = rowLine(state, row, panelView, this.theme, Math.max(0, innerWidth - 2), now, statusWidth, changes);
       lines.push(`${active.includes(row.id) ? roleColor(this.theme, "summary", "● ") : "  "}${rendered}`);
     }
     const hidden = Math.max(0, rows.length - capacity);
@@ -372,6 +440,31 @@ export class TaskTreeComponent implements Component, Focusable {
         detailLines.push(`Requires ${edge.ownerId === id ? "own" : `inherited from ${edge.ownerId}`} ${edge.kind} ${edge.id} @ ${state.pageByTask[taskId]}: ${status.completion}${status.dirty ? ", dirty" : ""} · ${safeText(target.title)}`);
       }
       for (const blocker of dependency.blockers) detailLines.push(`Blocked: ${safeText(blocker)}`);
+      // Attributed file changes, straight from the journal for the selected node.
+      if (checkpoint) {
+        const change = checkpointChanges(this.source.history(), state, { checkpointId: id }).at(-1);
+        if (change) {
+          const trimPath = (path: string): string => (path.length > 48 ? "…" + path.slice(-47) : path);
+          const shown = change.files.slice(0, 4).map(trimPath).join(", ");
+          detailLines.push(`Changes: ${change.files.length} file${change.files.length === 1 ? "" : "s"}, +${change.addedLines} -${change.removedLines} \u00b7 ${safeText(shown)}${change.files.length > 4 ? ` (+${change.files.length - 4} more)` : ""}`);
+        }
+      } else {
+        const changes = checkpointChanges(this.source.history(), state, { taskId: id });
+        if (changes.length) {
+          const files = new Set(changes.flatMap((change) => change.files));
+          const added = changes.reduce((sum, change) => sum + change.addedLines, 0);
+          const removed = changes.reduce((sum, change) => sum + change.removedLines, 0);
+          detailLines.push(`Changes: ${files.size} file${files.size === 1 ? "" : "s"}, +${added} -${removed} across ${changes.length} checkpoint${changes.length === 1 ? "" : "s"}`);
+        }
+      }
+      const requirements = checkpoint?.requirements ?? state.tasks[id]?.requirements;
+      if (requirements?.length) {
+        const history = this.source.history();
+        for (const rule of requirements) {
+          const unmet = unmetRequirements(state, history, [rule], checkpoint ? { checkpointId: id } : { taskId: id });
+          detailLines.push(`${unmet.length ? "\u2717" : "\u2713"} Requires: ${describeRequirement(rule)}${unmet.length ? ` \u00b7 unmet: ${safeText(unmet[0])}` : ""}`);
+        }
+      }
       if (checkpoint) {
         const deadline = countdownDeadline(checkpoint);
         detailLines.push(`Budget: ${checkpoint.budgetSeconds === undefined ? "missing (t to set)" : formatSeconds(checkpoint.budgetSeconds + (checkpoint.extraBudgetSeconds ?? 0))}${deadline === undefined ? "" : ` · ${checkpoint.forcedCountdown ? "Forced countdown" : "Remaining"}${state.countdownsPausedAt === undefined ? "" : " (paused)"}: ${countdownTime(deadline, countdownNow(state, now))}`}`);
@@ -385,7 +478,7 @@ export class TaskTreeComponent implements Component, Focusable {
         detailLines.push(`Time: ${timeTotals(stat)} · ${semantic.completion} · ${semantic.certainty}${semantic.dirty ? " · !dirty" : ""} · Lowest confidence ${percent(stat.lowest)} · Low ${stat.lowCount} · Unplanned leaves ${stat.unplanned}`);
       }
       for (const entry of this.source.history().filter((entry) => JSON.stringify(entry.event).includes(`"${id}"`)).slice(-4)) {
-        detailLines.push(`${entry.timestamp.slice(11, 19)} ${safeText(JSON.stringify(entry.event))}`);
+        detailLines.push(`${entry.timestamp.slice(11, 19)} ${safeText(eventSummary(entry.event))}`);
       }
     }
     const height = Math.max(1, Math.floor(this.height()));
@@ -402,7 +495,8 @@ export class TaskTreeComponent implements Component, Focusable {
     if (currentIndex >= this.offset + capacity) this.offset = currentIndex - capacity + 1;
     this.offset = Math.max(0, Math.min(this.offset, Math.max(0, rows.length - capacity)));
     const summary = summaryLine(total, this.theme);
-    if (height < 5) return framedLines([rows[currentIndex] ? rowLine(state, rows[currentIndex], this.view, this.theme, innerWidth, now, statusWidth) : summary], `Taskbus · ${timeTotals(total, true)} · ${pageTitle(state, this.view)}`, this.theme, width, height);
+    const changes = changeBars(this.source.history(), rows);
+    if (height < 5) return framedLines([rows[currentIndex] ? rowLine(state, rows[currentIndex], this.view, this.theme, innerWidth, now, statusWidth, changes) : summary], `Taskbus · ${timeTotals(total, true)} · ${pageTitle(state, this.view)}`, this.theme, width, height);
     const lines = [summary];
     this.input.focused = this.focused && this.searching;
     if (showSearch) {
@@ -410,7 +504,7 @@ export class TaskTreeComponent implements Component, Focusable {
       else lines.push(this.theme.fg("muted", `Search: ${safeText(this.view.query)} (c clear)`));
     }
     if (!rows.length) lines.push(this.theme.fg("muted", "No matching nodes. Use task_manage to create tasks and checkpoints."));
-    else for (const row of rows.slice(this.offset, this.offset + capacity)) lines.push(rowLine(state, row, this.view, this.theme, innerWidth, now, statusWidth));
+    else for (const row of rows.slice(this.offset, this.offset + capacity)) lines.push(rowLine(state, row, this.view, this.theme, innerWidth, now, statusWidth, changes));
     for (const line of wrappedDetails.slice(this.detailOffset, this.detailOffset + detailCapacity)) lines.push(line.startsWith("Status timed out") ? timeoutColor(this.theme, line) : this.theme.fg(line.startsWith("Blocked:") ? "warning" : "muted", line));
     if (scrollingDetails) lines.push(this.theme.fg("dim", `Details ${this.detailOffset + 1}-${this.detailOffset + detailCapacity}/${wrappedDetails.length} · PgUp/PgDn scroll`));
     while (lines.length < bodyHeight - 1) lines.push("");

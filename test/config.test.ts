@@ -39,3 +39,33 @@ test("configuration validates decay, thresholds and prompts", () => {
   assert.equal(confidenceColor(0.2, DEFAULT_CONFIG), "error");
   assert.equal(renderPrompt("{checkpointId} {confidence} {unknown}", { checkpointId: "CP-1", confidence: "50%" }), "CP-1 50% {unknown}");
 });
+
+test("budgetsEnabled defaults to true, merges as scalar and rejects non-boolean values", () => {
+  assert.equal(DEFAULT_CONFIG.budgetsEnabled, true);
+  assert.equal(mergeConfig(DEFAULT_CONFIG, { budgetsEnabled: false }).budgetsEnabled, false);
+  assert.equal(mergeConfig(mergeConfig(DEFAULT_CONFIG, { budgetsEnabled: false }), { decay: 0.9 }).budgetsEnabled, false);
+  for (const budgetsEnabled of [0, 1, "off", null]) {
+    assert.throws(() => mergeConfig(DEFAULT_CONFIG, { budgetsEnabled }), /budgetsEnabled/);
+  }
+});
+
+test("countdownReports accepts threshold arrays, call intervals and merges as scalar", () => {
+  assert.equal(DEFAULT_CONFIG.countdownReports, 1);
+  assert.deepEqual(mergeConfig(DEFAULT_CONFIG, { countdownReports: [10, 50, 30] }).countdownReports, [50, 30, 10]);
+  assert.deepEqual(mergeConfig(DEFAULT_CONFIG, { countdownReports: [] }).countdownReports, []);
+  assert.equal(mergeConfig(DEFAULT_CONFIG, { countdownReports: 5 }).countdownReports, 5);
+  assert.equal(mergeConfig(mergeConfig(DEFAULT_CONFIG, { countdownReports: 5 }), { decay: 0.9 }).countdownReports, 5);
+  for (const bad of [[0], [100], ["x" as never], [30, 30], Array.from({ length: 11 }, (_, i) => i + 1)]) {
+    assert.throws(() => mergeConfig(DEFAULT_CONFIG, { countdownReports: bad }), /countdownReports/);
+  }
+  for (const bad of [0, -1, 2.5, 1001]) {
+    assert.throws(() => mergeConfig(DEFAULT_CONFIG, { countdownReports: bad }), /countdownReports/);
+  }
+  assert.throws(() => mergeConfig(DEFAULT_CONFIG, { countdownReports: "every" as never }), /countdownReports/);
+});
+
+test("defaultEnabled defaults to true, merges as scalar and rejects non-boolean values", () => {
+  assert.equal(DEFAULT_CONFIG.defaultEnabled, true);
+  assert.equal(mergeConfig(DEFAULT_CONFIG, { defaultEnabled: false }).defaultEnabled, false);
+  assert.throws(() => mergeConfig(DEFAULT_CONFIG, { defaultEnabled: "off" }), /defaultEnabled/);
+});

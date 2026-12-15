@@ -14,6 +14,11 @@ export interface TaskbusConfig {
   checkpointLimit: number;
   maxBudgetSeconds: number;
   reminderEvery: number;
+  budgetsEnabled: boolean;
+  /** Remaining-share percentages (array) or an attributed-call interval (number) for after-call countdown summaries; 1 is the original per-call behavior, [] disables them. */
+  countdownReports: number[] | number;
+  /** Initial Taskbus state for new sessions; false starts them disabled with tools released. */
+  defaultEnabled: boolean;
   thresholds: ConfidenceThreshold[];
 }
 
@@ -22,6 +27,9 @@ export const DEFAULT_CONFIG: TaskbusConfig = {
   checkpointLimit: 8,
   maxBudgetSeconds: 300,
   reminderEvery: 5,
+  budgetsEnabled: true,
+  countdownReports: 1,
+  defaultEnabled: true,
   thresholds: [
     {
       id: "review",
@@ -43,7 +51,7 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 export function validateConfig(value: unknown): TaskbusConfig {
   if (!object(value)) throw new Error("Taskbus configuration must be an object");
-  const keys = ["decay", "checkpointLimit", "maxBudgetSeconds", "reminderEvery", "thresholds"];
+  const keys = ["decay", "checkpointLimit", "maxBudgetSeconds", "reminderEvery", "budgetsEnabled", "countdownReports", "defaultEnabled", "thresholds"];
   for (const key of Object.keys(value)) if (!keys.includes(key)) throw new Error(`Unknown configuration option: ${key}`);
   if (typeof value.decay !== "number" || !Number.isFinite(value.decay) || value.decay <= 0 || value.decay >= 1) {
     throw new Error("decay must be greater than 0 and less than 1");
@@ -55,6 +63,31 @@ export function validateConfig(value: unknown): TaskbusConfig {
   const maxBudgetSeconds = Object.hasOwn(value, "maxBudgetSeconds") ? value.maxBudgetSeconds : DEFAULT_CONFIG.maxBudgetSeconds;
   if (typeof maxBudgetSeconds !== "number" || !Number.isInteger(maxBudgetSeconds) || maxBudgetSeconds < 1 || maxBudgetSeconds > MAX_BUDGET_SECONDS) {
     throw new Error(`maxBudgetSeconds must be a positive integer (max ${MAX_BUDGET_SECONDS})`);
+  }
+  const budgetsEnabled = Object.hasOwn(value, "budgetsEnabled") ? value.budgetsEnabled : true;
+  if (typeof budgetsEnabled !== "boolean") throw new Error("budgetsEnabled must be a boolean");
+  const defaultEnabled = Object.hasOwn(value, "defaultEnabled") ? value.defaultEnabled : true;
+  if (typeof defaultEnabled !== "boolean") throw new Error("defaultEnabled must be a boolean");
+  const countdownReports = Object.hasOwn(value, "countdownReports") ? value.countdownReports : DEFAULT_CONFIG.countdownReports;
+  let levels: number | number[];
+  if (typeof countdownReports === "number") {
+    if (!Number.isInteger(countdownReports) || countdownReports < 1 || countdownReports > 1000) {
+      throw new Error("countdownReports call interval must be an integer from 1 to 1000");
+    }
+    levels = countdownReports;
+  } else if (Array.isArray(countdownReports)) {
+    if (countdownReports.length > 10) throw new Error("countdownReports accepts at most 10 thresholds");
+    const seen = new Set<number>();
+    for (const level of countdownReports) {
+      if (typeof level !== "number" || !Number.isInteger(level) || level < 1 || level > 99) {
+        throw new Error("countdownReports thresholds must be integers from 1 to 99");
+      }
+      if (seen.has(level)) throw new Error("countdownReports thresholds must be unique");
+      seen.add(level);
+    }
+    levels = [...seen].sort((a, b) => b - a);
+  } else {
+    throw new Error("countdownReports must be a call interval or an array of remaining-share percentages");
   }
   if (!Array.isArray(value.thresholds)) throw new Error("thresholds must be an array");
   const ids = new Set<string>();
@@ -72,7 +105,7 @@ export function validateConfig(value: unknown): TaskbusConfig {
     if (threshold.color !== "warning" && threshold.color !== "error") throw new Error("Threshold color must be warning or error");
     if (typeof threshold.prompt !== "string" || !threshold.prompt.trim()) throw new Error("Threshold prompt must contain text");
   }
-  const config = structuredClone({ ...value, maxBudgetSeconds }) as unknown as TaskbusConfig;
+  const config = structuredClone({ ...value, maxBudgetSeconds, budgetsEnabled, defaultEnabled, countdownReports: levels }) as unknown as TaskbusConfig;
   config.thresholds.sort((a, b) => b.below - a.below);
   return config;
 }
